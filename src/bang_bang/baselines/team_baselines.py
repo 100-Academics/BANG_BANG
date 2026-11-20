@@ -5,8 +5,11 @@ it produces P(home win) for game g.
 
 Baselines:
   1. home_floor: fixed P(home)=0.58 (the AGENTS.md floor)
-  2. elo_538: ELO with MoV-scaled K, +100 home, +rest bonus
-  3. netrtg_pyth: season-to-date ORtg/DRtg, regressed to league avg, Pythagorean
+  2. elo_538: ELO with MoV-scaled K, offseason mean reversion, modern home
+              advantage, and back-to-back rest adjustment
+  3. netrtg_pyth: season-to-date ORtg/DRtg with proper empirical-Bayes
+                  shrinkage, Pythagorean win%, Log5 matchup combination,
+                  and log-odds home-court adjustment
 """
 
 from __future__ import annotations
@@ -18,127 +21,177 @@ import polars as pl
 
 # ---------------------------------------------------------------- ELO
 class EloTracker:
-    """538-style NBA ELO.
+    """538-style NBA ELO with offseason reversion and realistic rest effects.
 
-    K = 20 * (1 + (MoV - 10)/20), clamped to [10, 30]
-    home advantage: +100 elo
-    rest bonus: +30 per day beyond 3 days off, capped +150
+    - K = k_base * (1 + (MoV - 10) / 20), clamped to [10, 30]
+    - Home advantage: +75 ELO (~2.5 pts in modern NBA; configurable)
+    - Rest adjustment:
+        * back-to-back (days_off == 1): -40 ELO
+        * normal rest (days_off == 2): 0 ELO
+        * extra rest (3 <= days_off <= 14): +15 ELO
+        * extended break / season gap (days_off > 14 or None): 0 ELO
     """
 
-    def __init__(self, k_base: float = 20.0, home: float = 100.0):
+    def __init__(
+        self,
+        k_base: float = 20.0,
+        home: float = 75.0,
+        b2b_penalty: float = -40.0,
+        extra_rest_bonus: float = 15.0,
+    ):
         self.k_base = k_base
         self.home = home
+        self.b2b_penalty = b2b_penalty
+        self.extra_rest_bonus = extra_rest_bonus
         self.ratings: dict[int, float] = {}
-        self.last_played: dict[int, pl.Date | None] = {}
+        self.last_played: dict[int, object] = {}
 
     def _rating(self, team_id: int) -> float:
         return self.ratings.setdefault(team_id, 1500.0)
 
-    @staticmethod
-    def _rest_bonus(team_id: int, date, last: dict) -> float:
-        prev = last.get(team_id)
+    def regress_offseason(self, revert: float = 0.25, mean: float = 1500.0) -> None:
+        """Regress ratings toward `mean` between seasons and clear last_played."""
+        for tid in list(self.ratings):
+            r = self.ratings[tid]
+            self.ratings[tid] = r + revert * (mean - r)
+        self.last_played.clear()
+
+    def rest_adjustment(self, team_id: int, date) -> float:
+        prev = self.last_played.get(team_id)
         if prev is None:
             return 0.0
         days_off = (date - prev).days
-        if days_off <= 3:
+        if days_off <= 0 or days_off > 14:
             return 0.0
-        return min(30.0 * (days_off - 3), 150.0)
+        if days_off == 1:
+            return self.b2b_penalty
+        if days_off >= 3:
+            return self.extra_rest_bonus
+        return 0.0
+
+    def effective_diff(self, home_id: int, away_id: int, date) -> float:
+        """Home minus away effective ELO, including home court and rest."""
+        eff_home = self._rating(home_id) + self.home + self.rest_adjustment(home_id, date)
+        eff_away = self._rating(away_id) + self.rest_adjustment(away_id, date)
+        return eff_home - eff_away
 
     def predict(self, home_id: int, away_id: int, date) -> float:
-        exp_home = self._rating(home_id) + self.home + self._rest_bonus(home_id, date, self.last_played)
-        exp_away = self._rating(away_id) + self._rest_bonus(away_id, date, self.last_played)
-        return 1.0 / (1.0 + 10 ** (-(exp_home - exp_away) / 400.0))
+        diff = self.effective_diff(home_id, away_id, date)
+        return 1.0 / (1.0 + 10.0 ** (-diff / 400.0))
 
-    def update(self, home_id: int, away_id: int, home_pts: float, away_pts: float, date) -> None:
-        pre_home = self._rating(home_id) + self.home + self._rest_bonus(home_id, date, self.last_played)
-        pre_away = self._rating(away_id) + self._rest_bonus(away_id, date, self.last_played)
-        expected = 1.0 / (1.0 + 10 ** (-(pre_home - pre_away) / 400.0))
+    def update(
+        self,
+        home_id: int,
+        away_id: int,
+        home_pts: float,
+        away_pts: float,
+        date,
+    ) -> None:
+        expected = self.predict(home_id, away_id, date)
         actual = 1.0 if home_pts > away_pts else (0.5 if home_pts == away_pts else 0.0)
         mov = abs(home_pts - away_pts)
-        k = min(max(self.k_base * (1 + (mov - 10) / 20.0), 10.0), 30.0)
+        k = min(max(self.k_base * (1.0 + (mov - 10.0) / 20.0), 10.0), 30.0)
         self.ratings[home_id] = self._rating(home_id) + k * (actual - expected)
-        self.ratings[away_id] = self._rating(away_id) + k * ((1 - actual) - (1 - expected))
+        self.ratings[away_id] = self._rating(away_id) + k * ((1.0 - actual) - (1.0 - expected))
         self.last_played[home_id] = date
         self.last_played[away_id] = date
 
 
-def elo_predictions(games: pl.DataFrame) -> pl.DataFrame:
-    """games: build.build_games output sorted by game_date.
-    Returns games + elo_pred_home_win."""
-    tr = EloTracker()
+def elo_predictions(
+    games: pl.DataFrame,
+    tracker: EloTracker | None = None,
+) -> pl.DataFrame:
+    """Walk all games chronologically, predicting before each update.
+
+    Returns games + `elo_pred`. Callers should apply warmup filtering AFTER
+    this walk so the tracker learns during warmup games.
+    """
+    tr = tracker if tracker is not None else EloTracker()
+    ordered = games.sort("game_date")
     preds = []
-    for row in games.iter_rows(named=True):
+    for row in ordered.iter_rows(named=True):
         p = tr.predict(row["home_team_id"], row["away_team_id"], row["game_date"])
         preds.append(p)
-        tr.update(row["home_team_id"], row["away_team_id"],
-                  row["home_pts"], row["away_pts"], row["game_date"])
-    return games.with_columns(pl.Series("elo_pred", preds))
+        tr.update(
+            row["home_team_id"],
+            row["away_team_id"],
+            row["home_pts"],
+            row["away_pts"],
+            row["game_date"],
+        )
+    return ordered.with_columns(pl.Series("elo_pred", preds))
 
 
 # ------------------------------------------------- net rating pythagorean
-def netrtg_predictions(games: pl.DataFrame) -> pl.DataFrame:
-    """Season-to-date ORtg/DRtg, regressed to league average, Pythagorean win%.
+def log5(p_a: float, p_b: float) -> float:
+    """Neutral-court win probability of team A vs team B via Bill James Log5."""
+    p_a = min(max(p_a, 1e-4), 1.0 - 1e-4)
+    p_b = min(max(p_b, 1e-4), 1.0 - 1e-4)
+    num = p_a * (1.0 - p_b)
+    den = num + p_b * (1.0 - p_a)
+    return num / den if den > 0 else 0.5
 
-    regression weight: 1 / (1 + 0.1 * (gp - 10)), floor 0.35 (like 538's SRS-ish shrink)
-    Pythagorean exponent: 13.3 (empirical NBA fit)
+
+def apply_home_logit(p_neutral: float, home_logit: float = 0.30) -> float:
+    """Shift a neutral-court win probability in log-odds space for home court."""
+    p_neutral = min(max(p_neutral, 1e-6), 1.0 - 1e-6)
+    logit = math.log(p_neutral / (1.0 - p_neutral)) + home_logit
+    return 1.0 / (1.0 + math.exp(-logit))
+
+
+def netrtg_predictions(
+    games: pl.DataFrame,
+    shrink_games: float = 15.0,
+    pyth_exp: float = 13.3,
+    home_logit: float = 0.30,
+) -> pl.DataFrame:
+    """Season-to-date ORtg/DRtg, regressed to league avg, Log5 + home logit.
+
+    Shrinkage weight: gp / (gp + shrink_games), so small samples regress
+    toward league average and larger samples converge to team efficiency.
     """
-    rows = []
-    s2d: dict[int, dict[str, float]] = {}  # team -> {poss, pts, opp_pts}
+    ordered = games.sort("game_date")
+    s2d: dict[int, dict[str, float]] = {}
+    league_ortg = 114.0
+    league_drtg = 114.0
+    preds: list[float] = []
 
-    for row in games.iter_rows(named=True):
-        gid = row["game_id"]
-        # predict first, then update
-        preds = []
-        for tid, drtg_src in ((row["home_team_id"], "away"), (row["away_team_id"], "home")):
-            st = s2d.get(tid)
-            if st is None or st["poss"] < 4 * 10:  # need ~10 games worth
-                preds.append(0.5)
-                continue
-            ortg = st["pts"] / st["poss"] * 100
-            drtg = st["opp_pts"] / st["poss"] * 100
-            gp = st["poss"] / 100  # possessions / ~100 per game
-            league_ortg, league_drtg = st["league_ortg"], st["league_drtg"]
-            reg = 1.0 / (1.0 + 0.1 * max(gp - 10, 0))
-            reg = max(reg, 0.35)
-            adj_ortg = league_ortg + (ortg - league_ortg) * reg
-            adj_drtg = league_drtg + (drtg - league_drtg) * reg
-            expn = 13.3
-            win_pct = adj_ortg ** expn / (adj_ortg ** expn + adj_drtg ** expn)
-            # home team gets the advantage baked in via drtg difference;
-            # add a small fixed home bump (~0.03) since drtg already captures venue? No —
-            # drtg is venue-neutral here, so add it explicitly.
-            if tid == row["home_team_id"]:
-                win_pct = min(win_pct + 0.03, 0.99)
-            preds.append(win_pct)
-        home_pred = preds[0]
-        rows.append((gid, home_pred))
+    def _team_pyth(tid: int) -> float:
+        st = s2d.get(tid)
+        if st is None or st["poss"] <= 0 or st["gp"] < 1:
+            return 0.5
+        ortg = st["pts"] / st["poss"] * 100.0
+        drtg = st["opp_pts"] / st["poss"] * 100.0
+        w = st["gp"] / (st["gp"] + shrink_games)
+        adj_ortg = league_ortg + (ortg - league_ortg) * w
+        adj_drtg = league_drtg + (drtg - league_drtg) * w
+        o_pow = adj_ortg ** pyth_exp
+        d_pow = adj_drtg ** pyth_exp
+        return o_pow / (o_pow + d_pow)
 
-        # update s2d
+    for row in ordered.iter_rows(named=True):
+        p_home_team = _team_pyth(row["home_team_id"])
+        p_away_team = _team_pyth(row["away_team_id"])
+        p_neutral = log5(p_home_team, p_away_team)
+        preds.append(apply_home_logit(p_neutral, home_logit=home_logit))
+
+        # update season-to-date totals
         for tid, pts, opp_pts, poss in (
             (row["home_team_id"], row["home_pts"], row["away_pts"], row["poss"]),
             (row["away_team_id"], row["away_pts"], row["home_pts"], row["poss_away"]),
         ):
-            st = s2d.setdefault(tid, {"poss": 0.0, "pts": 0.0, "opp_pts": 0.0,
-                                      "league_ortg": 116.0, "league_drtg": 116.0})
-            st["poss"] += poss
-            st["pts"] += pts
-            st["opp_pts"] += opp_pts
-        # league averages from all s2d data so far
-        if s2d:
-            tot_pts = sum(v["pts"] for v in s2d.values())
-            tot_opp = sum(v["opp_pts"] for v in s2d.values())
-            tot_poss = sum(v["poss"] for v in s2d.values())
-            if tot_poss > 0:
-                avg_ortg = tot_pts / tot_poss * 100
-                avg_drtg = tot_opp / tot_poss * 100
-                for v in s2d.values():
-                    v["league_ortg"] = avg_ortg
-                    v["league_drtg"] = avg_drtg
+            st = s2d.setdefault(tid, {"gp": 0.0, "poss": 0.0, "pts": 0.0, "opp_pts": 0.0})
+            st["gp"] += 1.0
+            st["poss"] += float(poss)
+            st["pts"] += float(pts)
+            st["opp_pts"] += float(opp_pts)
 
-    pred_map = {gid: p for gid, p in rows}
-    return games.with_columns(
-        pl.Series("netrtg_pred", [pred_map[g] for g in games["game_id"].to_list()])
-    )
+        tot_poss = sum(v["poss"] for v in s2d.values())
+        if tot_poss > 0:
+            league_ortg = sum(v["pts"] for v in s2d.values()) / tot_poss * 100.0
+            league_drtg = sum(v["opp_pts"] for v in s2d.values()) / tot_poss * 100.0
+
+    return ordered.with_columns(pl.Series("netrtg_pred", preds))
 
 
 def home_floor_predictions(games: pl.DataFrame) -> pl.DataFrame:

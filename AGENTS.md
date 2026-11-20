@@ -1,118 +1,39 @@
-This is a football projection model.
+# AGENTS.md
 
+This is an **NBA basketball projection model** (`BANG_BANG`).
 
+## Project Structure
 
-Current folder structure
+- `src/bang_bang/data/` — `nba_api` fetchers (`fetch.py`), parquet builders (`build.py`), and shared NBA schedule/warmup filters (`filters.py`)
+- `src/bang_bang/baselines/` — Team models (`team_baselines.py`: ELO, Net Rating Pythagorean + Log5) and player models (`player_baselines.py`: Marcel, minute-weighted per-36 decay + minutes regression)
+- `src/bang_bang/eval/` — Proper scoring rules (`metrics.py`: Brier, log-loss, calibration, MAE/RMSE/bias/Spearman)
+- `scripts/` — Data fetching, backtesting, experiments, live predictions (`predict.py`), and HTML board rendering (`board.py`)
+- `tests/` — Unit tests covering leakage, offseason ELO reversion, Log5, minute-weighting, and rookie retention
+- `NOTES.md` — Experiment log and settled decisions
 
+## Scope
 
+- Take in historical and current-season NBA stats and predict player component totals (`PTS`, `REB`, `AST`, `STL`, `BLK`) over **1 month to end of season**.
+- Does NOT need to predict horizons shorter than 1 month; maximum horizon is the end of the season.
+- Predict projected team wins over the same time spans.
+- Use a separate technique (if needed) to predict postseason series winners.
 
-LICENSE
+## Data Sources
 
-README.md
+- `nba_api` (primary, keyless)
+- `balldontlie` (optional API key in `.env`)
+- Reference sites in `README.md`
 
-AGENTS.md
+## Evaluation Standards & Baselines
 
+### Teams
+- **Home Team Floor**: Historically ~58–60% straight-up; any model below this is worse than guessing home court.
+- **Model Selection Metric**: Use **Brier score** and **log-loss** (proper scoring rules). Never evaluate straight-up moneyline picks as if they paid even money or -110.
+- **Closing Betting Lines (Gold Standard)**: Convert closing spread or moneyline to implied win probability. Beating -110 juice against real market lines requires >52.38% accuracy (54%+ over a large sample is strong).
+- **Public Analytics Benchmarks**: FiveThirtyEight (historical) / DRatings / DunksAndThrees (EPM).
 
-
-WHAT THIS DOES/WILL DO:
-take in stats, predict player stats over the next month to a year.
-
-It does NOT need to predict over time periods LESS than 1 month and has a maximum prediction time of the end of the season.
-
-
-
-This will predict component pieces of players. (over the time span)
-
-This will predict the number of wins a team is projected to get over a time span
-
-It should use separate technics (if needed) to try and predict who will win a postseason series.
-
-
-
-
-
-
-
-DATA:
-
-nba\_api
-
-balldontlie
-
-You can scrape somewhere too ig
-
-
-
-
-
-
-
-
-
-PREDICTION BASELINES TO COMPARE AGAINST:
-
-FOR TEAMS:
-
-
-Home Team Advantage / Naïve Winner: Predict the home team wins every time (historically wins \~58–60% of NBA games). Any model failing to beat 60% accuracy on straight-up game outcomes is worse than guessing home-court advantage.
-
-Simple ELO / Net Rating: Calculate team strength using rolling Net Rating (Offensive Rating minus Defensive Rating) adjusted for rest days and venue.
-
-
-
-Closing Betting Lines (The Gold Standard):
-
-
-
-&#x20;   Converting the Vegas closing point spread or moneyline into an implied win probability yields the most competitive baseline.
-
-
-
-&#x20;   Target: Beating the Vegas spread against the vigorish (juice) requires a 52.4% win rate (at standard -110 odds) just to break even. Achieving 54%+ over a large sample is considered top-tier.
-
-
-
-Public Analytics Models:
-
-
-
-&#x20;   FiveThirtyEight (historical) / DRatings / DunksAndThreeds (EPM): Check model log-loss and Brier score against established public rating 
-systems.
-
-
-
-FOR PLAYERS:
-
-
-Per-36 / Per-Minute Efficiency Model:Formula: $\\text{Predicted Output} = \\text{Weighted Stat per Minute} \\times \\text{Projected Minutes}$Why it matters: Playing time (minutes) accounts for \~70–80% of player production variance. A model predicting points directly without first predicting minutes will fail to beat this baseline.
-
-
-
-Basketball-Reference Simple Projection System (SPS / Marcel):
-
-
-
-&#x20;   Incorporates age curves, regresses to league average, and weights multi-year historical output.
-
-
-
-The ultimate benchmark for player-level prediction is the Sportsbook Consensus Closing Line (e.g., DraftKings, FanDuel, Pinnacle).   Over/Under Win Rate: Converting model point predictions into Over/Under picks against bookmaker lines.Break-Even Target: Beat 52.4% accuracy against standard -110 juice.Profitable Target: 54%–56% over a sample size of >500 props.
-
-
-
-Check median projections against established Daily Fantasy Sports (DFS) platforms and consensus aggregators:
-
-
-
-&#x20;   RotoGrinders / DailyFantasyFuel / LineStar
-
-
-
-&#x20;   NumberFire / SaberSim
-
-
-
-
-
-
-
+### Players
+- **Per-36 / Per-Minute Efficiency Model**: $\text{Predicted Output} = \text{Minute-Weighted Stat per Minute} \times \text{Projected Minutes}$ (minutes drive ~70–80% of production variance).
+- **Marcel / Simple Projection System**: Regresses prior-season output to realistic NBA league average with age adjustments.
+- **Honest Evaluation**: Track both all-predicted-player MAE (including 0-point injury/DNP misses) and active-player MAE, plus bias and Spearman rank correlation.
+- **Ultimate Benchmark**: Sportsbook consensus closing prop lines (DraftKings, FanDuel, Pinnacle) and DFS consensus aggregators (RotoGrinders, SaberSim, NumberFire).

@@ -4,8 +4,10 @@ Usage: uv run python scripts/board.py [season]
 Reads data/predictions/{season}_*.parquet (from scripts/predict.py) and writes
 data/predictions/board_{season}.html.
 """
+
 from __future__ import annotations
 
+import html
 import sys
 from pathlib import Path
 
@@ -15,7 +17,32 @@ RAW_DIR = Path(__file__).resolve().parents[1] / "data" / "raw"
 PRED_DIR = RAW_DIR.parent / "predictions"
 
 CSS = """
-body { color: var(--foreground); font: 14px/1.5 system-ui, -apple-system, 'Segoe UI', sans-serif; }
+:root {
+  --background: #ffffff;
+  --foreground: #111827;
+  --muted-foreground: #6b7280;
+  --border: #e5e7eb;
+  --card: #f3f4f6;
+  --accent: #2563eb;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --background: #0f172a;
+    --foreground: #f8fafc;
+    --muted-foreground: #94a3b8;
+    --border: #1e293b;
+    --card: #1e293b;
+    --accent: #3b82f6;
+  }
+}
+body {
+  background: var(--background);
+  color: var(--foreground);
+  font: 14px/1.5 system-ui, -apple-system, 'Segoe UI', sans-serif;
+  max-width: 960px;
+  margin: 24px auto;
+  padding: 0 16px;
+}
 h1 { font-size: 18px; margin: 0 0 2px; font-weight: 700; }
 .sub { color: var(--muted-foreground); font-size: 12px; margin-bottom: 4px; }
 h2 { font-size: 12px; text-transform: uppercase; letter-spacing: .06em;
@@ -43,9 +70,11 @@ td { padding: 3.5px 8px; border-bottom: 1px solid var(--border); font-size: 13px
 
 def _pbar(p: float) -> str:
     pct = int(round(p * 100))
-    return (f'<div class="barwrap"><div class="track"><div class="bar" '
-            f'style="width:{pct}%"></div></div>'
-            f'<span class="pill">{pct}%</span></div>')
+    return (
+        f'<div class="barwrap"><div class="track"><div class="bar" '
+        f'style="width:{pct}%"></div></div>'
+        f'<span class="pill">{pct}%</span></div>'
+    )
 
 
 def main(season: str):
@@ -54,71 +83,89 @@ def main(season: str):
     players = pl.read_parquet(PRED_DIR / f"{season}_player_preds.parquet")
     asof = games["game_date"].min()
     sources = players["source"].unique().sort().to_list()
+    horizon_days = int(players["horizon_days"][0]) if "horizon_days" in players.columns and len(players) else 30
+    gp_col = "gp" if "gp" in players.columns else "gp_2627"
 
     out = [
-        "<!doctype html><html><head><meta charset='utf-8'><style>", CSS, "</style></head><body>",
-        f"<h1>BANG_BANG &middot; {season} live projections</h1>",
-        f"<div class='sub'>asof {asof} &middot; teams: elo_538 (ratings carried across seasons) "
-        f"&middot; players: {' + '.join(sources)}, 30-day windows &middot; "
+        "<!doctype html><html><head><meta charset='utf-8'>",
+        f"<title>BANG_BANG · {html.escape(season)} Projections</title>",
+        "<style>",
+        CSS,
+        "</style></head><body>",
+        f"<h1>BANG_BANG &middot; {html.escape(season)} live projections</h1>",
+        f"<div class='sub'>asof {asof} &middot; teams: elo_538 (offseason-regressed carry) "
+        f"&middot; players: {' + '.join(sources)}, {horizon_days}-day window &middot; "
         f"{len(games)} games left on schedule</div>",
     ]
 
     out.append("<h2>Projected final standings</h2>")
-    out.append("<table><tr><th>team</th><th class='num'>record</th>"
-               "<th class='num'>proj. remaining</th><th class='num'>proj. final</th>"
-               "<th class='num'>proj. wins</th></tr>")
+    out.append(
+        "<table><tr><th>team</th><th class='num'>record</th>"
+        "<th class='num'>proj. remaining</th><th class='num'>proj. final</th>"
+        "<th class='num'>proj. wins</th></tr>"
+    )
     for r in standings.iter_rows(named=True):
         out.append(
-            f"<tr><td class='strong'>{r['team']}</td>"
+            f"<tr><td class='strong'>{html.escape(str(r['team']))}</td>"
             f"<td class='num muted'>{r['record']}</td>"
             f"<td class='num'>{r['proj_remaining_wins']:.1f} - {r['proj_remaining_losses']:.1f}</td>"
             f"<td class='num'>{r['proj_final_wins']:.1f} - {r['proj_final_losses']:.1f}</td>"
-            f"<td class='num strong'>{r['proj_final_wins']:.1f}</td></tr>")
+            f"<td class='num strong'>{r['proj_final_wins']:.1f}</td></tr>"
+        )
     out.append("</table>")
 
     out.append("<h2>Next 12 games (P(home) &middot; est. spread)</h2>")
-    out.append("<table><tr><th>date</th><th>away @ home</th>"
-               "<th>P(home)</th><th class='num'>est. spread</th></tr>")
+    out.append(
+        "<table><tr><th>date</th><th>away @ home</th>"
+        "<th>P(home)</th><th class='num'>est. spread</th></tr>"
+    )
     for r in games.head(12).iter_rows(named=True):
         sp = r["est_spread_pts"]
-        sp_s = f"home {sp:+.1f}" if sp >= 0 else f"away {-sp:.1f}"
+        sp_s = f"home {sp:+.1f}" if sp >= 0 else f"away {-sp:+.1f}"
         out.append(
             f"<tr><td class='muted'>{r['game_date'].strftime('%a %m/%d')}</td>"
-            f"<td>{r['away_team']} @ <span class='strong'>{r['home_team']}</span></td>"
+            f"<td>{html.escape(str(r['away_team']))} @ "
+            f"<span class='strong'>{html.escape(str(r['home_team']))}</span></td>"
             f"<td>{_pbar(r['p_home'])}</td>"
-            f"<td class='num muted'>{sp_s}</td></tr>")
+            f"<td class='num muted'>{sp_s}</td></tr>"
+        )
     out.append("</table>")
 
-    out.append("<h2>Top 50 players &middot; projected 30-day totals</h2>")
-    out.append("<table><tr><th></th><th>player</th><th>team</th>"
-               "<th class='num'>gp</th><th class='num'>src</th><th class='num'>PTS</th>"
-               "<th class='num'>REB</th><th class='num'>AST</th>"
-               "<th class='num'>STL</th><th class='num'>BLK</th></tr>")
+    out.append(f"<h2>Top 50 players &middot; projected {horizon_days}-day totals</h2>")
+    out.append(
+        "<table><tr><th></th><th>player</th><th>team</th>"
+        "<th class='num'>gp</th><th class='num'>src</th><th class='num'>PTS</th>"
+        "<th class='num'>REB</th><th class='num'>AST</th>"
+        "<th class='num'>STL</th><th class='num'>BLK</th></tr>"
+    )
     for i, r in enumerate(players.head(50).iter_rows(named=True), 1):
         src = "decay" if r["source"] == "per36_decay" else "marcel"
+        team_str = html.escape(str(r["team_abbrev"] or ""))
         out.append(
             f"<tr><td class='num muted'>{i}</td>"
-            f"<td class='strong'>{r['player_name']}</td>"
-            f"<td class='muted'>{r['team_abbrev']}</td>"
-            f"<td class='num muted'>{r['gp_2627']}</td>"
+            f"<td class='strong'>{html.escape(str(r['player_name']))}</td>"
+            f"<td class='muted'>{team_str}</td>"
+            f"<td class='num muted'>{r[gp_col]}</td>"
             f"<td class='num muted'>{src}</td>"
             f"<td class='num strong'>{r['pred_pts']:.0f}</td>"
             f"<td class='num'>{r['pred_reb']:.0f}</td>"
             f"<td class='num'>{r['pred_ast']:.0f}</td>"
             f"<td class='num'>{r['pred_stl']:.1f}</td>"
-            f"<td class='num'>{r['pred_blk']:.1f}</td></tr>")
+            f"<td class='num'>{r['pred_blk']:.1f}</td></tr>"
+        )
     out.append("</table>")
 
     out.append(
-        "<div class='foot'>Team baseline validated walk-forward on 2025-26 holdout "
-        "(see NOTES.md). Spread is a linear calibration of ELO diff on actual MoV "
-        "&mdash; not a market line. Player season-start projections use Marcel "
-        "(regressed 2025-26 totals); per-36 decay takes over once a player has "
-        "&ge;8 games. No Vegas/balldontlie line available (no API key).</div>")
+        "<div class='foot'>Team baseline validated walk-forward on prior-season holdout "
+        "by Brier score (see NOTES.md). Spread is calibrated on effective ELO diff "
+        "(including home court and rest) &mdash; not a market line. Player season-start "
+        "projections use Marcel; minute-weighted per-36 decay takes over once a player "
+        "has &ge;8 games (including rookies).</div>"
+    )
     out.append("</body></html>")
 
     p = PRED_DIR / f"board_{season}.html"
-    p.write_text("\n".join(out))
+    p.write_text("\n".join(out), encoding="utf-8")
     print(f"wrote {p}")
 
 
