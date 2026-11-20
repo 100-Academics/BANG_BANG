@@ -16,29 +16,35 @@ Keep this current — it exists so no experiment gets re-run.
   (2023-24, 2024-25, 2025-26; ~5 min, 91 API calls/season batch)
 - **Holdout discipline: 2025-26 is the clean holdout season. 2024-25 in-sample for diagnosis.**
   2026-27 (live) fetched via `scripts/fetch_live.py`.
-- Today = 2026-11-20. 2026-27 in progress (104 games played asof data fetch 10/26; 30 teams).
-- **2026-11-20: third-party audit verified + fixed (see "Audit fixes" below). Baselines below
-  were re-executed on 2026-11-20 and are the current settled numbers.**
+- Today = 2026-11-20. 2026-27 in progress (289 games played through 2026-11-19, ~19/team; 30 teams).
+- **2026-11-20 (round 1): third-party audit verified + fixed (see "Audit fixes" below). Baselines
+  below were re-executed 2026-11-20 and are the current settled numbers.**
+- **2026-11-20 (round 2): live-board roast verified + fixed (see "Live board fixes — round 2"
+  below). predict.py now runs a full-season 4-arm A/B, ships blend_elo_netrtg on 2026-11-20.**
 
 ## Layout
 - `src/bang_bang/data/fetch.py` — nba_api fetchers (schedule, team logs, per-team player logs, season stats w/ AGE); league-wide log calls with retry/backoff + per-team fallback
 - `src/bang_bang/data/build.py` — builds `games.parquet` (per-game, home/away box + poss/ortg/drtg) and `player_games.parquet`
 - `src/bang_bang/data/filters.py` — shared `nba_team_ids`, `filter_nba_games`, `warmup_game_ids` (update-all), `prev_season`, `available_seasons`, `team_scheduled_games_in_window`
-- `src/bang_bang/baselines/team_baselines.py` — home_floor, elo_538 (offseason reversion + b2b rest), netrtg_pyth (Log5 + shrinkage)
+- `src/bang_bang/baselines/team_baselines.py` — home_floor, elo_538 (offseason reversion + b2b rest), netrtg_pyth (Log5 + shrinkage), **NetRtgTracker (stateful, offseason 12-game carry)** (round 2)
 - `src/bang_bang/baselines/player_baselines.py` — per36_flat, per36_decay (minute-weighted, schedule-aware), marcel, fit_minutes_model (uncensored)
 - `src/bang_bang/eval/metrics.py` — acc/brier/logloss/cal (teams; betting EV at -110 only with market probs); MAE/RMSE/bias/Spearman (players; zero-filled DNP pool)
-- `scripts/eval_team.py [season]`, `scripts/eval_player_window.py <season> <prior> <asof>`, `scripts/eval_player.py [asof]`
+- `scripts/eval_team.py [season]`, `scripts/eval_player_window.py <season> <prior> <asof>`, `scripts/eval_player.py [asof]`, `scripts/exp_early_ab.py` (early/late A/B, round 2)
 - **Live entry points (added 2026-10-26):**
   - `scripts/fetch_live.py [season] [refresh]` — fetch an in-progress season (default 2026-27)
-  - `scripts/predict.py [season] [asof] [horizon|eos]` — A/B-validates team config on the prior season
-    (selects by Brier), walks to asof, predicts all remaining games + per-team proj. wins;
-    player 30-day (or end-of-season) projections (marcel + per36_decay outer join,
-    50/50 implicit+explicit minutes blend, schedule-based game counts)
-  - `scripts/board.py [season]` — renders `data/predictions/board_{season}.html` widget (light/dark CSS)
+  - `scripts/predict.py [season] [asof] [horizon|eos] [--allow-stale]` — **round 2**: staleness
+    guard (abort if played logs >5d behind asof), **full-season 4-arm A/B on prior season
+    (incl. early games 1–10): elo_fresh / elo_carry / netrtg_carry / blend_elo_netrtg,
+    selected by Brier**, early-season tie guard (<15 gp: never ship fresh on a ≤0.0015 tie),
+    82-game TBD normalization, logit-based spread calibration, dynamic `model_name` output;
+    player 30-day (or eos) projections (marcel + per36_decay outer join, minutes blend)
+  - `scripts/board.py [season]` — renders `data/predictions/board_{season}.html` widget
+    (light/dark CSS, **dynamic model subtitle from `model_name`** (round 2))
   - Outputs in `data/predictions/` (gitignored): team_preds, team_preds_games, player_preds
-- `tests/` (added 2026-11-20) — 12 tests: Brier/log-loss metrics, -110 EV, Log5 + away-team +
+- `tests/` (added 2026-11-20) — **13 tests**: Brier/log-loss metrics, -110 EV, Log5 + away-team +
   monotone shrinkage, offseason reversion, b2b rest, minute-weighted decay, right-censoring/DNP
-  retention, warmup game ids, schedule window counts. `uv run pytest` → 12 passed.
+  retention, warmup game ids, schedule window counts, **NetRtgTracker matchup sensitivity +
+  offseason carry** (round 2). `uv run pytest` → 13 passed.
 - `scripts/plot_benchmarks.py` (added 2026-11-20) — regenerates README benchmark charts in `DOCS/assets/`.
 
 ## Baselines — settled results
@@ -65,31 +71,77 @@ Re-executed 2026-11-20 (post-fix code):
   Pythagorean exp 13.3 → **Log5 matchup** → home logit +0.30. The old version
   discarded the away team entirely and used a backwards shrinkage formula —
   fixed 2026-11-20 (0.616 → 0.689 holdout acc).
-- **Default = elo_538 fresh+filtered.** netrtg_pyth is now a legitimate
-  second-place baseline (best acc on 2025-26, slightly worse brier).
+- **Default (live, round 2) = blend_elo_netrtg** — selected by the full-season A/B above
+  (noise-band adopt over elo_carry, P=0.082; complexity +1). netrtg_pyth and elo_538
+  remain the two component baselines; the post-warmup table above stays the canonical
+  mid/late-season comparison.
 
-### Teams — live A/B (re-run 2026-11-20, on 2025-26 holdout, update-all warmup, metric=Brier)
+### Teams — live A/B round 2 (2026-11-20, on 2025-26 holdout, FULL SEASON incl. games 1–10, metric=Brier)
+**Convention change (round 2): the live A/B now scores the full prior season including
+early games 1–10.** Rationale (verified with `scripts/exp_early_ab.py`): post-warmup-only
+scoring is a coin-flip between fresh and carry — on the late window (n=1220, both teams
+≥10 gp) fresh 0.2077 vs carry 0.2077 Brier is a literal tie — while on the early window
+(n=139, both teams <10 gp) carry-family arms clearly beat fresh (fresh 0.2440/0.583 acc
+vs elo_carry 0.2356/0.612, netrtg_carry 0.2292/0.612, blend 0.2301/0.612). The live
+season starts early, so the A/B must judge arms on early games too.
+
 | arm | acc | brier | logloss |
 |---|---|---|---|
-| fresh+unfiltered | 0.675 | 0.2081 | 0.6033 |
-| **fresh+filtered (ships)** | **0.675** | **0.2077** | **0.6025** |
-| carry+unfiltered | 0.681 | 0.2081 | 0.6052 |
-| carry+filtered | 0.682 | 0.2080 | 0.6050 |
+| elo_fresh | 0.663 | 0.2123 | 0.6124 |
+| elo_carry (25% reversion) | 0.674 | 0.2114 | 0.6128 |
+| netrtg_carry (12-g prior carry) | 0.677 | 0.2117 | 0.6128 |
+| **blend_elo_netrtg (50/50) — SHIPS** | **0.681** | **0.2098** | **0.6082** |
 
-- **Carry vs fresh = NOISE BAND.** Paired bootstrap (10k, n=1220): acc diff +0.74pp
-  CI95 [−1.0, +2.5] p≈0.44; brier diff +0.0003 CI95 [−0.0037, +0.0042] p≈0.92;
-  logloss diff +0.0025 CI95 [−0.0071, +0.0122] p≈0.63.
-- **VERDICT FLIPPED (2026-11-20):** deep-carry was originally shipped via the fake
-  bet-EV metric (+0.348/u) despite *worse* Brier. Under proper Brier selection +
-  offseason reversion, fresh+filtered wins (and is simpler — no multi-season walk).
-  predict.py A/B now selects by Brier and shipped **fresh+filtered** on 2026-11-20.
-  Do not re-try "carry is better" without a fresh A/B — this ordering is metric-dependent.
-- Est. spread on the board = linear calibration of MoV vs **effective** ELO diff
-  (home +75 and rest included, so P(home) and spread are consistent):
-  ~0.047 pts/ELO (~21 ELO per point) over 1485 games on 2026-11-20. Not a market line.
+- **Blend vs carry = NOISE BAND.** Paired bootstrap (10k, n=1381, full season): brier
+  +0.00136 CI95 [−0.00112, +0.00390], P(blend worse)=0.082. Blend vs fresh: +0.00248
+  CI95 [−0.00217, +0.00710], P=0.089. Carry vs fresh: +0.00116 CI95 [−0.00439, +0.00664],
+  P=0.300 (true coin-flip). → **blend adopted as noise-band edit; complexity delta +1
+  (second tracker, no tuned weight — 50/50 is fixed, not fitted).** It has the best point
+  estimate on full/early/late windows alike and wins the early window that a live season
+  starts in. Do not re-declare the blend dead without a full-season A/B.
+- **Early-season tie guard (predict.py):** if fresh wins the A/B while the live season has
+  <15 gp/team, fresh may only ship when it beats the best carry-family arm by >0.0015 Brier
+  (inside the paired-noise half-width). Not triggered on 2026-11-20 (blend wins outright).
+- **Staleness guard (predict.py):** abort if `played.game_date.max()` is >5 days behind
+  `asof` (stale cache silently drops every game in between — the 2026-11-20 board-roast
+  bug: Oct-26 cache + Nov-19 asof dropped ~8–10 games/team). Override with `--allow-stale`.
+  Fix order: `uv run python scripts/fetch_live.py 2026-27 1` first.
+- **82-game TBD normalization (predict.py):** unassigned NBA Cup TBD games (schedule rows
+  with team id 0) are projected at the team's remaining win rate so final standings pace
+  to a full season instead of 69–74 games. (2026-27 schedule assigns ~84 games/team, so
+  totals pace to the scheduled count; normalization fires only when scheduled < 82.)
+- **Spread calibration (round 2):** `est_spread_pts = pts_per_logit × logit(p)` with
+  pts_per_logit = Σ(logit·MoV)/Σ(logit²) fit on the A/B season + live played games
+  (8.28 pts/logit over 1670 games on 2026-11-20). Spread and P(home) are now consistent
+  by construction, and away favorites can appear (previously all 12 next games were
+  home-favored under blind fresh ELO). Not a market line.
+- **Dynamic board header (round 2):** board.py prints the actual shipped arm from
+  `model_name` (was hardcoded "offseason-regressed carry" while fresh ran — the
+  2026-11-20 board showed the wrong subtitle).
+- **NetRtgTracker config (round 2):** stateful ORtg/DRtg totals → shrink `w=gp/(gp+15)` →
+  Pythagorean exp 13.3 → Log5 → home logit +0.30; offseason carry = scale totals to 12
+  games (`regress_offseason(carry_games=12)`). elo_carry walks all prior seasons with 25%
+  reversion each (unchanged from round 1).
+- **Shipped on 2026-11-20: blend_elo_netrtg.** 2026-27 board: standings pace 84 games
+  (Celtics 61.5 … Cavaliers 44.3), away favorites present, players mixed
+  decay/marcel (Kawhi 4 gp → marcel, SGA 18 gp → decay, rookies retained).
 - **Vegas line baseline NOT yet implemented** — ESPN public API does NOT expose historical
   spreads/totals. Options: balldontlie (key in `.env`, but odds endpoints are GOAT-tier
   401), or scraping. **Still the #1 missing baseline.**
+
+<details><summary>Superseded: live A/B round 1 (post-warmup only, 2026-11-20)</summary>
+
+| arm | acc | brier | logloss |
+|---|---|---|---|
+| fresh+unfiltered | 0.675 | 0.2081 | 0.6033 |
+| **fresh+filtered (shipped round 1)** | **0.675** | **0.2077** | **0.6025** |
+| carry+unfiltered | 0.681 | 0.2081 | 0.6052 |
+| carry+filtered | 0.682 | 0.2080 | 0.6050 |
+
+Carry vs fresh on the post-warmup window = noise band (bootstrap P≈0.44–0.92) → round 1
+shipped fresh+filtered on Brier. Round 2 showed that window is a tie (0.2077 vs 0.2077)
+and the decision moved to the full-season A/B, where the carry-family arms win.
+</details>
 
 ### Teams — carry depth + netrtg blend (2026-10-26, scripts/exp_team_blend.py) — SUPERSEDED 2026-11-20
 NOTE: this harness uses the UPDATE-ALL convention (warmup games update ELO,
@@ -101,9 +153,11 @@ Tuned w_elo × home_offset on 2024-25 in-sample (fresh walk); holdout = 2025-26:
 | ELO carry 3-season, home=80 | 0.679 | 0.2111 | +0.357 |
 | **ELO carry 3-season, home=100** | **0.678** | 0.2132 | **+0.356** |
 | ELO fresh, home=100 (established) | 0.666 | 0.2116 | +0.333 |
-- **netrtg_pyth blend: NO added value at the time** — tuned w_elo picked w=1.0 (no blend).
-  With the netrtg model fixed (Log5 + shrinkage), the harness now re-tests the blend
-  against the fixed baseline — re-run before re-declaring it dead.
+- **netrtg_pyth blend: RESOLVED (round 2, 2026-11-20).** Originally "no added value" with
+  the broken netrtg (tuned w picked w=1.0). With the fixed netrtg + the full-season A/B,
+  the 50/50 blend is the **best arm on the 2025-26 holdout** (0.2098 Brier; noise-band
+  adopt over elo_carry, P=0.082). **SHIPPED in predict.py.** See "live A/B round 2" above.
+  (The old in-sample w-tuning is no longer the selection path — the A/B fixes w=0.5.)
 - **home=80: NOT shipped** — strong in-sample but a tie on holdout → "basically the same"
   → kept the simpler offset. (Offset is now 75 in the new ELO defaults.)
 - **Deep carry verdict SUPERSEDED**: see live A/B above (noise band, fresh ships on Brier).
@@ -170,7 +224,8 @@ anchors dropped, fut==0 rows kept; minute-weighted rates; schedule game counts):
 - Schedule has **TBD placeholder rows** (team ids 0, null names, Dec dates) and future-game
   `status` carries the tip-off time ("7:00 pm ET"), not "Scheduled". Use
   `status.str.starts_with("Final")` — "Final/OT" exists (5 games in 2026-27).
-- 2026-27: 30 teams, 82-86 games each (1157 remaining + 104 played asof 10/26).
+- 2026-27: 30 teams, ~84 games each assigned (as of the 2026-11-20 refresh: 289 Final
+  games through 11/19 + 974 scheduled remaining).
 
 ## Audit fixes — third-party audit, verified 2026-11-20
 Audit claims checked against the code and re-run data. **All verified TRUE**
@@ -228,6 +283,44 @@ Audit claims checked and found already-correct / not applicable:
 - "10–15 live weeks before declaring an edge" → applies to future Vegas-props logging
   (not yet implemented; still parked).
 
+## Live board fixes — round 2, verified 2026-11-20
+Third-party roast of the round-1 board (generated 2026-11-20 from the Oct-26 data
+snapshot). Claims checked against the code + data. **All verified TRUE** unless noted.
+
+Verified claims (claim → evidence → fix):
+1. **Stale cache dropped ~100 games** — board totals were 69–74 games/team
+   (measured: fw+fl min/max = 69.0/74.0 on the round-1 board), top-50 players 100%
+   marcel (measured: 381 marcel / 20 decay, top-12 all marcel, gp 4–7), 95.6% of
+   games home-favored. Cause: `predict.py` read the Oct-26 cache (104 Final games)
+   while filtering `future` to ≥ Nov 19 — every game played Oct 27–Nov 18 was simply
+   absent. → **Staleness guard**: abort if `played.max(date)` >5d behind asof
+   (`--allow-stale` overrides); refresh via `fetch_live.py` first. Re-run on 2026-11-20:
+   289 games played through 11/19, player mix decay+marcel, away favorites appear.
+2. **A/B coin-flip shipped "blind" fresh ELO** — round-1 A/B scored post-warmup only,
+   where fresh vs carry is a literal tie (0.2077 vs 0.2077 Brier, late window n=1220);
+   the early window (n=139) is where carry matters (fresh 0.2440 vs carry 0.2356,
+   netrtg 0.2292, blend 0.2301 — `exp_early_ab.py`). Fresh ELO at ~1500 + home +75
+   then compressed standings to 44.6 (Pistons) / 37.2 (OKC) with all 12 next games
+   home-favored. → **Full-season 4-arm A/B** (incl. games 1–10) + early-season tie
+   guard; shipped **blend_elo_netrtg** (0.2098, best on all three windows).
+3. **board.py subtitle hardcoded** — printed "elo_538 (offseason-regressed carry)"
+   while `elo_fresh` actually ran (measured: round-1 board subtitle). → dynamic
+   `model_name` from the games parquet (verified: board now prints blend_elo_netrtg).
+4. **netrtg_pyth missing from live model** — TRUE: round-1 predict.py had no netrtg
+   arm despite 0.689 holdout acc. → NetRtgTracker added; blend wins the A/B.
+5. **82-game normalization** — round-1 standings paced 69–74 games (TBD Cup games
+   unassigned in schedule). → TBD games projected at remaining win rate. (Note:
+   2026-27 schedule now assigns ~84 games/team, so totals pace to 84; the "82-game
+   pace" board heading is a label, not a cap — flagged as cosmetic.)
+6. **Structural ceiling (roster-blind team ELO)** — agreed as a model-class limit,
+   not a bug (franchise ELO can't know about Jaylen Brown → PHI / Kawhi → TOR).
+   Parked: seeding team ratings from player projections or win totals.
+
+Re-executed 2026-11-20 (round-2 code): `uv run pytest` 13/13; full-season A/B
+(0.663/0.2123 fresh, 0.674/0.2114 carry, 0.677/0.2117 netrtg, **0.681/0.2098 blend —
+ships**); live predict + board on fresh 2026-27 data (289 games, standings 61.5 →
+44.3, away favorites, mixed player sources, rookies retained).
+
 ## Bugs found & fixed (do not re-investigate)
 - nba_api `gameDate` is a **string** `MM/DD/YYYY HH:MM:SS` (schedule) / ISO (logs) — cast via strptime.
 - `AVAILABLE_FLAG` arrives as **string** — cast before comparing to 1.
@@ -249,12 +342,16 @@ Audit claims checked and found already-correct / not applicable:
 3. Postseason series model (separate technique per AGENTS.md).
 4. DunksAndThrees EPM / Cleaning The Glass per-36 as *features* for a regression model.
 (Tried & settled 2026-10-26: decay half-life sweep → hl=28; explicit minutes model →
-50/50 blend shipped; ELO+netrtg blend → no added value; home-offset tuning → kept +100.)
+50/50 blend shipped; home-offset tuning → kept +100. ELO+netrtg blend was "no added
+value" with the broken netrtg — RESOLVED round 2: ships on the full-season A/B.)
+5. **Roster-aware team seeding** — seed team ratings from player projections or win
+   totals (the structural ceiling of roster-blind franchise ELO, per the round-2 roast).
 
 ## Conventions
 - A baseline ships only if it beats the current default on held-out data; "basically the same" → keep the simpler one.
 - **Model selection metric: Brier / log-loss (proper scoring rules). Never bet-EV without real closing lines.** (2026-11-20)
 - **Single warmup convention: UPDATE-ALL** (walk + update on all games; score post-warmup via `warmup_game_ids`). Numbers from the old skip-warmup harness are NOT comparable. (2026-11-20)
+- **Live A/B scores the FULL prior season (incl. games 1–10)** — early games are where preseason carry earns its keep; post-warmup-only scoring is a coin-flip (2026-11-20 round 2).
 - Record every experiment here (result + script + date).
-- Run `uv run pytest` (12 tests) after touching baselines/metrics.
+- Run `uv run pytest` (13 tests) after touching baselines/metrics.
 - No `.env` key committed; balldontlie key goes in `.env` as `BALLDONTLIE_API_KEY=...`.

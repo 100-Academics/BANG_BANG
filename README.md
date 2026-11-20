@@ -48,9 +48,9 @@ data/predictions/board_2026-27.html                # standalone projection board
 ## Benchmarks
 
 > [!NOTE]
-> Numbers below are the **post-fix verified runs** (re-executed 2026-11-20 on the cached 2025-26 holdout) under the single canonical **update-all** warmup convention (walk every game, score the post-warmup 10+ games). Selection metric: **Brier score** (proper scoring rule; betting EV is only computed when closing lines are supplied). Re-run `scripts/eval_team.py`, `scripts/eval_player_window.py`, and `scripts/plot_benchmarks.py` after any model change.
+> Numbers below are the **verified runs re-executed 2026-11-20** on the cached `2025-26` holdout. Two scoring views are reported: the **post-warmup baseline table** (walk every game, score the post-warmup 10+ games — the canonical mid/late-season comparison) and the **full-season live A/B** (scores the entire prior season, including early games 1–10, because a live season starts early and preseason carry earns its keep there). Selection metric: **Brier score** (proper scoring rule; betting EV only with closing lines). Re-run `scripts/eval_team.py`, `scripts/eval_player_window.py`, and `scripts/plot_benchmarks.py` after any model change.
 
-### Team Outcomes (`2025-26` Holdout, n=1220)
+### Team Outcomes — post-warmup baselines (`2025-26` Holdout, n=1220)
 
 | Model | Straight-Up Acc | Brier Score | Log-loss |
 | --- | ---: | ---: | ---: |
@@ -59,7 +59,18 @@ data/predictions/board_2026-27.html                # standalone projection board
 | `elo_538` (carry + filtered, 25% offseason reversion) | 68.2% | 0.2080 | 0.6050 |
 | `netrtg_pyth` (Log5 + empirical-Bayes shrinkage) | **68.9%** | 0.2079 | 0.6044 |
 
-Paired bootstrap (10k resamples, carry − fresh): acc +0.74pp CI95 [−1.0, +2.5] (p≈0.44); brier +0.0003 CI95 [−0.0037, +0.0042]; log-loss +0.0025 CI95 [−0.0071, +0.0122]. **Carry is inside the noise band** → the simpler fresh walk ships (A/B selects by Brier).
+On this window carry vs fresh is a **coin-flip** (paired bootstrap, 10k resamples: brier +0.0003 CI95 [−0.0037, +0.0042], p≈0.92; acc +0.74pp CI95 [−1.0, +2.5], p≈0.44) — a fresh-vs-carry decision made here would be metric-dependent noise.
+
+### Team Outcomes — full-season live A/B (`2025-26` Holdout, n=1381, ships to `predict.py`)
+
+| Arm | Straight-Up Acc | Brier Score | Log-loss |
+| --- | ---: | ---: | ---: |
+| `elo_fresh` | 66.3% | 0.2123 | 0.6124 |
+| `elo_carry` (25% offseason reversion) | 67.4% | 0.2114 | 0.6128 |
+| `netrtg_carry` (Log5 + shrinkage, 12-game prior carry) | 67.7% | 0.2117 | 0.6128 |
+| **`blend_elo_netrtg` (50/50 — SHIPS)** | **68.1%** | **0.2098** | **0.6082** |
+
+The early window (both teams <10 gp, n=139) is where the separation lives: `elo_fresh` 58.3% acc / 0.2440 Brier vs `netrtg_carry` 61.2% / 0.2292 and the blend 61.2% / 0.2301 (`scripts/exp_early_ab.py`). The blend is a **noise-band adopt** over `elo_carry` (brier +0.00136 CI95 [−0.00112, +0.00390], P=0.082) with a fixed 50/50 weight — adopted, tagged, complexity +1. `predict.py` also guards the live run: a staleness check aborts if cached played logs are >5 days behind `asof` (`--allow-stale` to override), and a <15-gp tie guard never ships `elo_fresh` on a ≤0.0015 Brier margin against the carry-family arms.
 
 ### Player 30-Day Points (`2025-26` Holdout Windows, active ≥30 pool)
 

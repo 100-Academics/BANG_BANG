@@ -6,9 +6,10 @@ Writes GitHub-theme-matched PNGs to DOCS/assets/:
   - player-benchmarks-light.png / player-benchmarks-dark.png
 
 Numbers are the verified 2025-26 holdout runs re-executed 2026-11-20
-(post Log5 / offseason-reversion / minute-weighting fixes, update-all
-warmup convention). Update the data dicts below after re-running
-scripts/eval_team.py and scripts/eval_player_window.py.
+(post Log5 / offseason-reversion / minute-weighting fixes; team panel 1 =
+post-warmup baselines, team panel 2 = full-season live A/B incl. early games).
+Update the data dicts below after re-running scripts/eval_team.py,
+scripts/eval_player_window.py, and scripts/exp_early_ab.py.
 """
 
 from __future__ import annotations
@@ -85,21 +86,21 @@ def make_team_chart(mode: str) -> Path:
     for txt in leg.get_texts():
         txt.set_color(t["fg"])
 
-    # Panel 2: Brier score (lower is better) — A/B arms on 2025-26
-    arms = ["fresh +\nfiltered", "fresh +\nunfiltered", "carry +\nunfiltered", "carry +\nfiltered"]
-    brier = [0.2077, 0.2081, 0.2081, 0.2080]
-    bcolors = [t["secondary"], t["primary"], t["bar_muted"], t["bar_mid"]]
+    # Panel 2: Brier score (lower is better) — full-season live A/B arms on 2025-26
+    arms = ["elo_fresh", "elo_carry\n(25% reversion)", "netrtg_carry\n(12-g prior)", "blend 50/50\n(SHIPS)"]
+    brier = [0.2123, 0.2114, 0.2117, 0.2098]
+    bcolors = [t["bar_muted"], t["bar_mid"], t["primary"], t["secondary"]]
     y2 = np.arange(len(arms))
 
     _style_ax(ax2, t)
     bars2 = ax2.barh(y2, brier, height=0.55, color=bcolors, edgecolor="none")
     ax2.set_yticks(y2)
     ax2.set_yticklabels(arms, color=t["fg"])
-    ax2.set_xlim(0.2072, 0.2086)
+    ax2.set_xlim(0.2088, 0.2135)
     ax2.set_xlabel("Brier Score (lower is better)", color=t["muted"], fontsize=9.5)
-    ax2.set_title("2025-26 Holdout: Calibration (Brier)", color=t["fg"], fontsize=11, fontweight="bold", pad=10)
+    ax2.set_title("2025-26 Holdout: Full-Season A/B (Brier)", color=t["fg"], fontsize=11, fontweight="bold", pad=10)
     for bar, val in zip(bars2, brier):
-        ax2.text(val + 0.00025, bar.get_y() + bar.get_height() / 2, f"{val:.4f}",
+        ax2.text(val + 0.0002, bar.get_y() + bar.get_height() / 2, f"{val:.4f}",
                  va="center", ha="left", color=t["fg"], fontsize=9.5, fontweight="bold")
 
     fig.suptitle("BANG_BANG Team Baselines — 2025-26 Walk-Forward Holdout (verified 2026-11-20)",

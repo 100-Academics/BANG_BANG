@@ -9,6 +9,7 @@ import polars as pl
 
 from bang_bang.baselines.team_baselines import (
     EloTracker,
+    NetRtgTracker,
     apply_home_logit,
     log5,
     netrtg_predictions,
@@ -31,13 +32,9 @@ def test_elo_rest_adjustment_b2b_and_season_gap():
     tr = EloTracker(home=75.0, b2b_penalty=-40.0, extra_rest_bonus=15.0)
     tr.last_played[1] = datetime.date(2025, 11, 1)
 
-    # Back-to-back gets penalized
     assert tr.rest_adjustment(1, datetime.date(2025, 11, 2)) == -40.0
-    # Normal 1 day off = 0
     assert tr.rest_adjustment(1, datetime.date(2025, 11, 3)) == 0.0
-    # Extra rest (3..14 days) = small bonus
     assert tr.rest_adjustment(1, datetime.date(2025, 11, 5)) == 15.0
-    # Season boundary / extended hiatus (>14 days) = 0 (no +150 bug)
     assert tr.rest_adjustment(1, datetime.date(2026, 10, 20)) == 0.0
 
 
@@ -47,24 +44,35 @@ def test_elo_effective_diff_matches_predict():
     diff = tr.effective_diff(1, 2, d)
     p = tr.predict(1, 2, d)
 
-    # Equal teams should still reflect home-court advantage in BOTH diff and p
     assert diff == 75.0
     assert p > 0.5
     assert math.isclose(p, 1.0 / (1.0 + 10.0 ** (-diff / 400.0)))
 
 
+def test_netrtg_tracker_offseason_carry_and_matchup_sensitivity():
+    tr = NetRtgTracker(shrink_games=15.0, home_logit=0.30)
+    for _ in range(20):
+        tr.update(1, 2, 124.0, 96.0, 100.0, 100.0)
+        tr.update(3, 4, 110.0, 110.0, 100.0, 100.0)
+
+    # Team 3 hosting weak Team 2 must have much higher win prob than hosting elite Team 1
+    assert tr.predict(3, 2) > tr.predict(3, 1) + 0.25
+
+    tr.regress_offseason(carry_games=12.0)
+    assert math.isclose(tr.s2d[1]["gp"], 12.0)
+    # Carried efficiency still remembers Team 1 > Team 2 on opening night
+    assert tr.predict(1, 2) > 0.65
+
+
 def test_log5_and_netrtg_uses_away_team_and_monotone_shrinkage():
-    # Log5 sanity: stronger opponent lowers win prob
     assert log5(0.7, 0.3) > log5(0.7, 0.7)
     assert math.isclose(log5(0.7, 0.7), 0.5, abs_tol=1e-9)
     assert apply_home_logit(0.5, home_logit=0.30) > 0.5
 
-    # Build a tiny season where Team 1 is elite, Team 2 is terrible, Team 3 is average
     d0 = datetime.date(2025, 10, 20)
     rows = []
     gid = 1
     for i in range(12):
-        # Team 1 crushes Team 2
         rows.append({
             "game_id": f"g{gid}",
             "game_date": d0 + datetime.timedelta(days=i * 2),
@@ -76,7 +84,6 @@ def test_log5_and_netrtg_uses_away_team_and_monotone_shrinkage():
             "poss_away": 100.0,
         })
         gid += 1
-        # Team 3 splits evenly with Team 4
         rows.append({
             "game_id": f"g{gid}",
             "game_date": d0 + datetime.timedelta(days=i * 2 + 1),
@@ -89,7 +96,6 @@ def test_log5_and_netrtg_uses_away_team_and_monotone_shrinkage():
         })
         gid += 1
 
-    # Now compare Team 3 hosting Team 2 (terrible) vs Team 3 hosting Team 1 (elite)
     test_date = d0 + datetime.timedelta(days=30)
     rows.append({
         "game_id": "vs_weak",

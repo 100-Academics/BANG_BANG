@@ -101,11 +101,7 @@ def elo_predictions(
     games: pl.DataFrame,
     tracker: EloTracker | None = None,
 ) -> pl.DataFrame:
-    """Walk all games chronologically, predicting before each update.
-
-    Returns games + `elo_pred`. Callers should apply warmup filtering AFTER
-    this walk so the tracker learns during warmup games.
-    """
+    """Walk all games chronologically, predicting before each update."""
     tr = tracker if tracker is not None else EloTracker()
     ordered = games.sort("game_date")
     preds = []
@@ -139,58 +135,98 @@ def apply_home_logit(p_neutral: float, home_logit: float = 0.30) -> float:
     return 1.0 / (1.0 + math.exp(-logit))
 
 
-def netrtg_predictions(
-    games: pl.DataFrame,
-    shrink_games: float = 15.0,
-    pyth_exp: float = 13.3,
-    home_logit: float = 0.30,
-) -> pl.DataFrame:
-    """Season-to-date ORtg/DRtg, regressed to league avg, Log5 + home logit.
+class NetRtgTracker:
+    """Walk-forward ORtg/DRtg Pythagorean + Log5 + home-logit tracker."""
 
-    Shrinkage weight: gp / (gp + shrink_games), so small samples regress
-    toward league average and larger samples converge to team efficiency.
-    """
-    ordered = games.sort("game_date")
-    s2d: dict[int, dict[str, float]] = {}
-    league_ortg = 114.0
-    league_drtg = 114.0
-    preds: list[float] = []
+    def __init__(
+        self,
+        shrink_games: float = 15.0,
+        pyth_exp: float = 13.3,
+        home_logit: float = 0.30,
+    ):
+        self.shrink_games = shrink_games
+        self.pyth_exp = pyth_exp
+        self.home_logit = home_logit
+        self.s2d: dict[int, dict[str, float]] = {}
+        self.league_ortg = 114.0
+        self.league_drtg = 114.0
 
-    def _team_pyth(tid: int) -> float:
-        st = s2d.get(tid)
+    def regress_offseason(self, carry_games: float = 12.0) -> None:
+        """Carry a fraction of prior-season efficiency into the next season."""
+        for st in self.s2d.values():
+            if st["gp"] > 0 and st["poss"] > 0:
+                scale = carry_games / st["gp"]
+                st["gp"] = carry_games
+                st["poss"] *= scale
+                st["pts"] *= scale
+                st["opp_pts"] *= scale
+
+    def team_pyth(self, tid: int) -> float:
+        st = self.s2d.get(tid)
         if st is None or st["poss"] <= 0 or st["gp"] < 1:
             return 0.5
         ortg = st["pts"] / st["poss"] * 100.0
         drtg = st["opp_pts"] / st["poss"] * 100.0
-        w = st["gp"] / (st["gp"] + shrink_games)
-        adj_ortg = league_ortg + (ortg - league_ortg) * w
-        adj_drtg = league_drtg + (drtg - league_drtg) * w
-        o_pow = adj_ortg ** pyth_exp
-        d_pow = adj_drtg ** pyth_exp
+        w = st["gp"] / (st["gp"] + self.shrink_games)
+        adj_ortg = self.league_ortg + (ortg - self.league_ortg) * w
+        adj_drtg = self.league_drtg + (drtg - self.league_drtg) * w
+        o_pow = adj_ortg ** self.pyth_exp
+        d_pow = adj_drtg ** self.pyth_exp
         return o_pow / (o_pow + d_pow)
 
-    for row in ordered.iter_rows(named=True):
-        p_home_team = _team_pyth(row["home_team_id"])
-        p_away_team = _team_pyth(row["away_team_id"])
-        p_neutral = log5(p_home_team, p_away_team)
-        preds.append(apply_home_logit(p_neutral, home_logit=home_logit))
+    def predict(self, home_id: int, away_id: int, date=None) -> float:
+        del date
+        p_neutral = log5(self.team_pyth(home_id), self.team_pyth(away_id))
+        return apply_home_logit(p_neutral, home_logit=self.home_logit)
 
-        # update season-to-date totals
+    def update(
+        self,
+        home_id: int,
+        away_id: int,
+        home_pts: float,
+        away_pts: float,
+        poss_home: float,
+        poss_away: float,
+    ) -> None:
         for tid, pts, opp_pts, poss in (
-            (row["home_team_id"], row["home_pts"], row["away_pts"], row["poss"]),
-            (row["away_team_id"], row["away_pts"], row["home_pts"], row["poss_away"]),
+            (home_id, home_pts, away_pts, poss_home),
+            (away_id, away_pts, home_pts, poss_away),
         ):
-            st = s2d.setdefault(tid, {"gp": 0.0, "poss": 0.0, "pts": 0.0, "opp_pts": 0.0})
+            st = self.s2d.setdefault(tid, {"gp": 0.0, "poss": 0.0, "pts": 0.0, "opp_pts": 0.0})
             st["gp"] += 1.0
             st["poss"] += float(poss)
             st["pts"] += float(pts)
             st["opp_pts"] += float(opp_pts)
 
-        tot_poss = sum(v["poss"] for v in s2d.values())
+        tot_poss = sum(v["poss"] for v in self.s2d.values())
         if tot_poss > 0:
-            league_ortg = sum(v["pts"] for v in s2d.values()) / tot_poss * 100.0
-            league_drtg = sum(v["opp_pts"] for v in s2d.values()) / tot_poss * 100.0
+            self.league_ortg = sum(v["pts"] for v in self.s2d.values()) / tot_poss * 100.0
+            self.league_drtg = sum(v["opp_pts"] for v in self.s2d.values()) / tot_poss * 100.0
 
+
+def netrtg_predictions(
+    games: pl.DataFrame,
+    shrink_games: float = 15.0,
+    pyth_exp: float = 13.3,
+    home_logit: float = 0.30,
+    tracker: NetRtgTracker | None = None,
+) -> pl.DataFrame:
+    """Season-to-date ORtg/DRtg, regressed to league avg, Log5 + home logit."""
+    tr = tracker if tracker is not None else NetRtgTracker(
+        shrink_games=shrink_games, pyth_exp=pyth_exp, home_logit=home_logit
+    )
+    ordered = games.sort("game_date")
+    preds: list[float] = []
+    for row in ordered.iter_rows(named=True):
+        preds.append(tr.predict(row["home_team_id"], row["away_team_id"]))
+        tr.update(
+            row["home_team_id"],
+            row["away_team_id"],
+            row["home_pts"],
+            row["away_pts"],
+            row["poss"],
+            row["poss_away"],
+        )
     return ordered.with_columns(pl.Series("netrtg_pred", preds))
 
 

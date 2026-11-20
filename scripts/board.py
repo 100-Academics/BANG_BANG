@@ -83,7 +83,16 @@ def main(season: str):
     players = pl.read_parquet(PRED_DIR / f"{season}_player_preds.parquet")
     asof = games["game_date"].min()
     sources = players["source"].unique().sort().to_list()
-    horizon_days = int(players["horizon_days"][0]) if "horizon_days" in players.columns and len(players) else 30
+    horizon_days = (
+        int(players["horizon_days"][0])
+        if "horizon_days" in players.columns and len(players)
+        else 30
+    )
+    model_name = (
+        str(games["model_name"][0])
+        if "model_name" in games.columns and len(games)
+        else "elo_538"
+    )
     gp_col = "gp" if "gp" in players.columns else "gp_2627"
 
     out = [
@@ -93,12 +102,12 @@ def main(season: str):
         CSS,
         "</style></head><body>",
         f"<h1>BANG_BANG &middot; {html.escape(season)} live projections</h1>",
-        f"<div class='sub'>asof {asof} &middot; teams: elo_538 (offseason-regressed carry) "
+        f"<div class='sub'>asof {asof} &middot; teams: {html.escape(model_name)} "
         f"&middot; players: {' + '.join(sources)}, {horizon_days}-day window &middot; "
-        f"{len(games)} games left on schedule</div>",
+        f"{len(games)} scheduled games left</div>",
     ]
 
-    out.append("<h2>Projected final standings</h2>")
+    out.append("<h2>Projected final standings (82-game pace)</h2>")
     out.append(
         "<table><tr><th>team</th><th class='num'>record</th>"
         "<th class='num'>proj. remaining</th><th class='num'>proj. final</th>"
@@ -156,11 +165,11 @@ def main(season: str):
     out.append("</table>")
 
     out.append(
-        "<div class='foot'>Team baseline validated walk-forward on prior-season holdout "
-        "by Brier score (see NOTES.md). Spread is calibrated on effective ELO diff "
-        "(including home court and rest) &mdash; not a market line. Player season-start "
-        "projections use Marcel; minute-weighted per-36 decay takes over once a player "
-        "has &ge;8 games (including rookies).</div>"
+        "<div class='foot'>Team model selected walk-forward on prior-season holdout "
+        "by Brier score (see NOTES.md). Spread is calibrated on model log-odds "
+        "&mdash; not a market line. Projected final wins normalize for unassigned NBA Cup "
+        "TBD games to an 82-game season. Player season-start projections use Marcel; "
+        "minute-weighted per-36 decay takes over once a player has &ge;8 games.</div>"
     )
     out.append("</body></html>")
 

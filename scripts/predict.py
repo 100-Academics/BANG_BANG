@@ -1,36 +1,28 @@
 """Live prediction entry point for BANG_BANG.
 
-Usage: uv run python scripts/predict.py [season] [asof] [horizon_days|eos]
+Usage: uv run python scripts/predict.py [season] [asof] [horizon_days|eos] [--allow-stale]
 Defaults: season=2026-27, asof=today, horizon=30.
 
-Teams (elo_538 default baseline):
-  1. A/B on the prior season (holdout), 4 arms:
-       fresh/carry x unfiltered/filtered, scored with proper update-all
-       warmup (10-game warmup per team) and selected by lowest Brier score.
-  2. Winning config walks forward to `asof`; predicts P(home win) for every
-     remaining scheduled NBA game and per-team projected wins/final record.
-  3. Est. point spread: linear calibration of actual MoV on effective ELO diff
-     (INCLUDING home-court advantage and rest adjustment) so spread and win
-     probability are always consistent.
-
-Players:
-  - marcel (prior-season stats, gp>=15, regressed, age-adjusted) — season-start
-  - per36_decay (hl=28d, minute-weighted rates, schedule-aware 50/50
-    implicit+explicit minutes blend, needs >=8 games) takes over once eligible
-  - outer join between marcel and per36_decay so rookies and returning players
-    are never dropped once active
-  - strict `game_date < asof` filtering to prevent leakage on historical runs
-
-Outputs (gitignored):
-  data/predictions/{season}_team_preds.parquet        (projected standings)
-  data/predictions/{season}_team_preds_games.parquet  (per remaining game)
-  data/predictions/{season}_player_preds.parquet
+Guards & model selection:
+  - Staleness guard: aborts if cached played logs are >5 days behind `asof`
+    (preventing silent dropped games between cache date and `asof`) unless
+    `--allow-stale` is explicitly passed.
+  - Full-season A/B on the prior season (including games 1-10 so preseason
+    carry is honestly evaluated alongside post-warmup accuracy) comparing:
+      * elo_fresh
+      * elo_carry (offseason-regressed 25%)
+      * netrtg_carry (Log5 + empirical-Bayes shrinkage + prior-season carry)
+      * blend_elo_netrtg (50/50 ELO carry + NetRtg carry)
+    Selected by lowest Brier score.
+  - 82-game standings normalization: accounts for unassigned NBA Cup TBD games
+    by projecting any unscheduled games (<82) at the team's remaining win rate.
 """
 
 from __future__ import annotations
 
 import copy
 import datetime
+import math
 import sys
 
 import polars as pl
@@ -41,38 +33,32 @@ from bang_bang.baselines.player_baselines import (
     predict_marcel,
     predict_per36_decay,
 )
-from bang_bang.baselines.team_baselines import EloTracker
+from bang_bang.baselines.team_baselines import EloTracker, NetRtgTracker
 from bang_bang.data.build import build_games, build_player_games
 from bang_bang.data.fetch import RAW_DIR, fetch_schedule
 from bang_bang.data.filters import (
-    WARMUP_GAMES,
     available_seasons,
     filter_nba_games,
     nba_team_ids,
     prev_season,
     team_scheduled_games_in_window,
-    warmup_game_ids,
 )
 from bang_bang.eval.metrics import team_outcome_metrics
 
 PRED_DIR = RAW_DIR.parent / "predictions"
 OFFSEASON_REVERT = 0.25
+NETRTG_CARRY_GAMES = 12.0
+REG_SEASON_GAMES = 82
+MAX_STALE_DAYS = 5
 
 
-def _walk(
-    tr: EloTracker,
-    games: pl.DataFrame,
-    collect: list[tuple[float, float]] | None = None,
-) -> None:
-    """Update tracker over completed games (sorted by date).
+def _prob_to_logit(p: float) -> float:
+    p = min(max(p, 1e-5), 1.0 - 1e-5)
+    return math.log(p / (1.0 - p))
 
-    When `collect` is provided, records (effective_elo_diff, signed_mov) BEFORE
-    each update so spread calibration includes home-court and rest effects.
-    """
+
+def _walk_elo(tr: EloTracker, games: pl.DataFrame) -> None:
     for row in games.sort("game_date").iter_rows(named=True):
-        diff = tr.effective_diff(row["home_team_id"], row["away_team_id"], row["game_date"])
-        if collect is not None:
-            collect.append((diff, float(row["home_pts"]) - float(row["away_pts"])))
         tr.update(
             row["home_team_id"],
             row["away_team_id"],
@@ -82,51 +68,81 @@ def _walk(
         )
 
 
-def _score(tr_factory, games: pl.DataFrame) -> dict:
-    """Walk-forward score: update on ALL games, score only post-warmup games."""
-    tr = tr_factory()
-    ordered = games.sort("game_date")
-    warm = warmup_game_ids(ordered, warmup=WARMUP_GAMES)
-    preds: list[float] = []
-    gids: list[str] = []
-    for row in ordered.iter_rows(named=True):
-        p = tr.predict(row["home_team_id"], row["away_team_id"], row["game_date"])
+def _walk_netrtg(tr: NetRtgTracker, games: pl.DataFrame) -> None:
+    for row in games.sort("game_date").iter_rows(named=True):
         tr.update(
             row["home_team_id"],
             row["away_team_id"],
             row["home_pts"],
             row["away_pts"],
-            row["game_date"],
+            row["poss"],
+            row["poss_away"],
         )
-        if row["game_id"] in warm:
-            preds.append(p)
-            gids.append(row["game_id"])
-    g = ordered.filter(pl.col("game_id").is_in(gids)).with_columns(pl.Series("p", preds))
-    return team_outcome_metrics(g, "p")
 
 
-def _deep_carry(target_season: str, use_filter: bool, revert: float = OFFSEASON_REVERT) -> EloTracker:
-    """Walk ELO through every available season before `target_season`, oldest first,
-    applying offseason mean reversion between seasons."""
+def _deep_carry_elo(target_season: str, revert: float = OFFSEASON_REVERT) -> EloTracker:
     tr = EloTracker()
-    seasons = [s for s in available_seasons() if s < target_season]
-    for s in seasons:
+    for s in available_seasons():
+        if s >= target_season:
+            break
         games = build_games(s)
-        if use_filter:
-            sched_p = RAW_DIR / f"{s}_schedule.parquet"
-            if sched_p.exists():
-                games = filter_nba_games(games, nba_team_ids(fetch_schedule(s)))
-        _walk(tr, games)
+        sched_p = RAW_DIR / f"{s}_schedule.parquet"
+        if sched_p.exists():
+            games = filter_nba_games(games, nba_team_ids(fetch_schedule(s)))
+        _walk_elo(tr, games)
         tr.regress_offseason(revert=revert)
     return tr
 
 
-def _combine_player_preds(
-    marcel: pl.DataFrame,
-    decay: pl.DataFrame,
-) -> pl.DataFrame:
-    """Combine per36_decay and marcel with a full outer join so rookies and
-    returning players with >=8 games are never dropped."""
+def _carry_netrtg(prior_games: pl.DataFrame, carry_games: float = NETRTG_CARRY_GAMES) -> NetRtgTracker:
+    tr = NetRtgTracker()
+    _walk_netrtg(tr, prior_games)
+    tr.regress_offseason(carry_games=carry_games)
+    return tr
+
+
+def _eval_arm(
+    games: pl.DataFrame,
+    elo_tr: EloTracker | None,
+    nr_tr: NetRtgTracker | None,
+    w_elo: float,
+) -> tuple[dict, list[tuple[float, float]]]:
+    """Walk full season (including games 1-10) and return (metrics, calib_pairs)."""
+    ordered = games.sort("game_date")
+    preds: list[float] = []
+    calib: list[tuple[float, float]] = []
+
+    for row in ordered.iter_rows(named=True):
+        p_elo = elo_tr.predict(row["home_team_id"], row["away_team_id"], row["game_date"]) if elo_tr else 0.5
+        p_nr = nr_tr.predict(row["home_team_id"], row["away_team_id"]) if nr_tr else 0.5
+        p = w_elo * p_elo + (1.0 - w_elo) * p_nr
+        preds.append(p)
+        calib.append((_prob_to_logit(p), float(row["home_pts"]) - float(row["away_pts"])))
+
+        if elo_tr is not None:
+            elo_tr.update(
+                row["home_team_id"],
+                row["away_team_id"],
+                row["home_pts"],
+                row["away_pts"],
+                row["game_date"],
+            )
+        if nr_tr is not None:
+            nr_tr.update(
+                row["home_team_id"],
+                row["away_team_id"],
+                row["home_pts"],
+                row["away_pts"],
+                row["poss"],
+                row["poss_away"],
+            )
+
+    scored = ordered.with_columns(pl.Series("p", preds))
+    return team_outcome_metrics(scored, "p"), calib
+
+
+def _combine_player_preds(marcel: pl.DataFrame, decay: pl.DataFrame) -> pl.DataFrame:
+    """Full outer join between marcel and decay so rookies are never dropped."""
     if len(decay) == 0:
         return marcel.with_columns(pl.lit("marcel").alias("source")).drop("reg", strict=False)
     if len(marcel) == 0:
@@ -154,6 +170,7 @@ def main(
     season: str,
     asof: datetime.date | None = None,
     horizon: str = "30",
+    allow_stale: bool = False,
 ):
     asof = asof or datetime.date.today()
     prior = prev_season(season)
@@ -162,17 +179,10 @@ def main(
 
     sched = fetch_schedule(season)
     sched_prior = fetch_schedule(prior)
-    have_pre = (RAW_DIR / f"{pre_prior}_schedule.parquet").exists()
-
     nba_cur = nba_team_ids(sched)
     nba_prior = nba_team_ids(sched_prior)
-    nba_pre = nba_team_ids(fetch_schedule(pre_prior)) if have_pre else None
-    print(
-        f"asof={asof}  NBA teams: {season}={len(nba_cur)} {prior}={len(nba_prior)} "
-        f"{pre_prior}={'n/a' if nba_pre is None else len(nba_pre)}"
-    )
 
-    # ---------------- current season: played (< asof, NBA-only) + future
+    # ---------------- current season: played (< asof, NBA-only) + staleness guard
     cur = build_games(season)
     played = (
         filter_nba_games(cur, nba_cur)
@@ -180,72 +190,132 @@ def main(
         .filter(pl.col("game_date") < asof)
         .sort("game_date")
     )
+
+    if len(played) > 0:
+        last_played_date = played["game_date"].max()
+        stale_days = (asof - last_played_date).days
+        if stale_days > MAX_STALE_DAYS:
+            msg = (
+                f"STALE CACHE: {season} played logs end on {last_played_date} "
+                f"({stale_days} days behind asof={asof}). Running with stale logs "
+                f"drops all games played between {last_played_date} and {asof}.\n"
+                f"Refresh first: uv run python scripts/fetch_live.py {season} 1\n"
+                f"(Or pass --allow-stale to override.)"
+            )
+            if not allow_stale:
+                raise RuntimeError(msg)
+            print(f"WARNING: {msg}")
+    else:
+        last_played_date = None
+
     future = (
         filter_nba_games(sched, nba_cur)
         .filter(pl.col("game_date") >= asof)
         .filter(~pl.col("status").str.starts_with("Final"))
         .sort("game_date")
     )
-    print(f"{season}: {len(played)} NBA games played before {asof}, {len(future)} remaining")
+    avg_gp = (2.0 * len(played)) / max(len(nba_cur), 1)
+    print(
+        f"asof={asof}  last_played={last_played_date}  "
+        f"{season}: {len(played)} NBA games played (~{avg_gp:.1f}/team), {len(future)} scheduled remaining"
+    )
 
-    # ---------------- A/B on the prior season (holdout), selected by Brier score
-    prior_games = build_games(prior)
-    arms: dict[str, tuple] = {
-        "fresh+unfiltered": (lambda: EloTracker(), prior_games),
-        "fresh+filtered": (lambda: EloTracker(), filter_nba_games(prior_games, nba_prior)),
+    # ---------------- full-season A/B on prior season (includes early-season games 1-10)
+    prior_games = filter_nba_games(build_games(prior), nba_prior).sort("game_date")
+    has_pre_prior = (RAW_DIR / f"{pre_prior}_games.parquet").exists()
+    pre_prior_games = (
+        filter_nba_games(build_games(pre_prior), nba_team_ids(fetch_schedule(pre_prior)))
+        if has_pre_prior and (RAW_DIR / f"{pre_prior}_schedule.parquet").exists()
+        else None
+    )
+
+    elo_carry_prior = _deep_carry_elo(prior)
+    nr_carry_prior = _carry_netrtg(pre_prior_games) if pre_prior_games is not None else NetRtgTracker()
+
+    arm_specs = {
+        "elo_fresh": (lambda: EloTracker(), lambda: None, 1.0),
+        "elo_carry": (lambda: copy.deepcopy(elo_carry_prior), lambda: None, 1.0),
+        "netrtg_carry": (lambda: None, lambda: copy.deepcopy(nr_carry_prior), 0.0),
+        "blend_elo_netrtg": (
+            lambda: copy.deepcopy(elo_carry_prior),
+            lambda: copy.deepcopy(nr_carry_prior),
+            0.5,
+        ),
     }
-    if len(available_seasons()) > 1:
-        snap_u = _deep_carry(prior, use_filter=False)
-        snap_f = _deep_carry(prior, use_filter=True)
-        arms["carry+unfiltered"] = (lambda s=snap_u: copy.deepcopy(s), prior_games)
-        arms["carry+filtered"] = (
-            lambda s=snap_f: copy.deepcopy(s),
-            filter_nba_games(prior_games, nba_prior),
-        )
 
-    results = {}
-    print(f"\nA/B on {prior} (holdout, update-all warmup={WARMUP_GAMES}g, metric=Brier):")
-    for name, (factory, games) in arms.items():
-        m = _score(factory, games)
+    results: dict[str, dict] = {}
+    calib_by_arm: dict[str, list[tuple[float, float]]] = {}
+    print(f"\nA/B on {prior} (full season incl. early games, metric=Brier):")
+    for name, (ef, nf, w_elo) in arm_specs.items():
+        m, calib = _eval_arm(prior_games, ef(), nf(), w_elo)
         results[name] = m
+        calib_by_arm[name] = calib
         print(
-            f"  {name:19s} acc={m['acc']:.3f} brier={m['brier']:.4f} "
+            f"  {name:18s} acc={m['acc']:.3f} brier={m['brier']:.4f} "
             f"logloss={m['logloss']:.4f} cal={m['cal_err']:+.3f} (n={m['n']})"
         )
+
     winner = min(results, key=lambda k: results[k]["brier"])
-    use_carry = winner.startswith("carry")
-    use_filter = "filtered" in winner
+    # Early-season guard: never discard preseason carry over a <0.001 Brier noise tie
+    if winner == "elo_fresh" and avg_gp < 15.0:
+        best_carry = min(
+            ("elo_carry", "netrtg_carry", "blend_elo_netrtg"),
+            key=lambda k: results[k]["brier"],
+        )
+        if results[best_carry]["brier"] - results["elo_fresh"]["brier"] <= 0.0015:
+            print(
+                f"  -> early-season tie ({results['elo_fresh']['brier']:.4f} vs "
+                f"{results[best_carry]['brier']:.4f}): preferring {best_carry}"
+            )
+            winner = best_carry
     print(f"  -> shipping: {winner}")
 
-    # ---------------- live team walk to asof + spread calibration
-    calib: list[tuple[float, float]] = []
-    src_prior = prior_games if not use_filter else filter_nba_games(prior_games, nba_prior)
+    # ---------------- live trackers walked to asof
+    w_elo = arm_specs[winner][2]
+    live_elo: EloTracker | None = None
+    live_nr: NetRtgTracker | None = None
+    if w_elo > 0.0:
+        live_elo = _deep_carry_elo(season) if winner != "elo_fresh" else EloTracker()
+    if w_elo < 1.0:
+        live_nr = _carry_netrtg(prior_games)
 
-    if use_carry:
-        tr = _deep_carry(prior, use_filter=use_filter)
-        _walk(tr, src_prior, collect=calib)
-        tr.regress_offseason(revert=OFFSEASON_REVERT)
-    else:
-        # Calibrate spread on prior season separately without carrying ratings into live tracker
-        calib_tr = EloTracker()
-        _walk(calib_tr, src_prior, collect=calib)
-        tr = EloTracker()
+    calib = list(calib_by_arm[winner])
+    for row in played.iter_rows(named=True):
+        p_e = live_elo.predict(row["home_team_id"], row["away_team_id"], row["game_date"]) if live_elo else 0.5
+        p_n = live_nr.predict(row["home_team_id"], row["away_team_id"]) if live_nr else 0.5
+        p_comb = w_elo * p_e + (1.0 - w_elo) * p_n
+        calib.append((_prob_to_logit(p_comb), float(row["home_pts"]) - float(row["away_pts"])))
+        if live_elo is not None:
+            live_elo.update(
+                row["home_team_id"],
+                row["away_team_id"],
+                row["home_pts"],
+                row["away_pts"],
+                row["game_date"],
+            )
+        if live_nr is not None:
+            live_nr.update(
+                row["home_team_id"],
+                row["away_team_id"],
+                row["home_pts"],
+                row["away_pts"],
+                row["poss"],
+                row["poss_away"],
+            )
 
-    _walk(tr, played, collect=calib)
-
-    num = sum(d * m for d, m in calib)
-    den = sum(d * d for d, _ in calib)
-    pts_per_elo = num / den if den else 0.035
-    print(
-        f"spread calibration: {pts_per_elo:.4f} pts/ELO over {len(calib)} games "
-        f"(~{1.0 / pts_per_elo:.0f} ELO per point)"
-    )
+    # Calibrate spread (home - away pts) directly on model log-odds so spread & P(home) always agree
+    num = sum(lg * mov for lg, mov in calib)
+    den = sum(lg * lg for lg, _ in calib)
+    pts_per_logit = num / den if den else 7.5
+    print(f"spread calibration: {pts_per_logit:.2f} pts per logit over {len(calib)} games")
 
     # ---------------- per remaining game
     rows = []
     for row in future.iter_rows(named=True):
-        p = tr.predict(row["home_team_id"], row["away_team_id"], row["game_date"])
-        eff_d = tr.effective_diff(row["home_team_id"], row["away_team_id"], row["game_date"])
+        p_e = live_elo.predict(row["home_team_id"], row["away_team_id"], row["game_date"]) if live_elo else 0.5
+        p_n = live_nr.predict(row["home_team_id"], row["away_team_id"]) if live_nr else 0.5
+        p = w_elo * p_e + (1.0 - w_elo) * p_n
+        spread = pts_per_logit * _prob_to_logit(p)
         rows.append({
             "game_id": row["game_id"],
             "game_date": row["game_date"],
@@ -253,9 +323,10 @@ def main(
             "away_team": row["away_team_name"],
             "p_home": round(p, 4),
             "p_away": round(1.0 - p, 4),
-            "elo_home": round(tr.ratings.get(row["home_team_id"], 1500.0), 1),
-            "elo_away": round(tr.ratings.get(row["away_team_id"], 1500.0), 1),
-            "est_spread_pts": round(pts_per_elo * eff_d, 1),  # + = home favored
+            "elo_home": round(live_elo.ratings.get(row["home_team_id"], 1500.0), 1) if live_elo else 1500.0,
+            "elo_away": round(live_elo.ratings.get(row["away_team_id"], 1500.0), 1) if live_elo else 1500.0,
+            "est_spread_pts": round(spread, 1),  # + = home favored
+            "model_name": winner,
         })
     team_preds = pl.DataFrame(rows)
 
@@ -269,9 +340,7 @@ def main(
         )
         .unique()
     )
-    id2name = {
-        r["home_team_id"]: r["home_team_name"] for r in id2name_df.iter_rows(named=True)
-    }
+    id2name = {r["home_team_id"]: r["home_team_name"] for r in id2name_df.iter_rows(named=True)}
 
     tw: dict[str, float] = {}
     tl: dict[str, float] = {}
@@ -283,9 +352,7 @@ def main(
 
     wins: dict[str, int] = {}
     losses: dict[str, int] = {}
-    for r in played.select(["home_team_id", "away_team_id", "home_pts", "away_pts"]).iter_rows(
-        named=True
-    ):
+    for r in played.select(["home_team_id", "away_team_id", "home_pts", "away_pts"]).iter_rows(named=True):
         h = id2name.get(r["home_team_id"], str(r["home_team_id"]))
         a = id2name.get(r["away_team_id"], str(r["away_team_id"]))
         if r["home_pts"] > r["away_pts"]:
@@ -297,14 +364,22 @@ def main(
 
     proj_rows = []
     for name in sorted(set(list(tw) + list(wins))):
+        w_cur, l_cur = wins.get(name, 0), losses.get(name, 0)
         pw, pl_ = tw.get(name, 0.0), tl.get(name, 0.0)
+        rem_sched = pw + pl_
+        # Account for unassigned NBA Cup TBD games so final pace reflects an 82-game season
+        tbd_games = max(0.0, REG_SEASON_GAMES - (w_cur + l_cur + rem_sched))
+        if tbd_games > 0 and rem_sched > 0:
+            rem_wp = pw / rem_sched
+            pw += tbd_games * rem_wp
+            pl_ += tbd_games * (1.0 - rem_wp)
         proj_rows.append({
             "team": name,
-            "record": f"{wins.get(name, 0)}-{losses.get(name, 0)}",
+            "record": f"{w_cur}-{l_cur}",
             "proj_remaining_wins": round(pw, 1),
             "proj_remaining_losses": round(pl_, 1),
-            "proj_final_wins": round(wins.get(name, 0) + pw, 1),
-            "proj_final_losses": round(losses.get(name, 0) + pl_, 1),
+            "proj_final_wins": round(w_cur + pw, 1),
+            "proj_final_losses": round(l_cur + pl_, 1),
         })
     team_wins = pl.DataFrame(proj_rows).sort("proj_final_wins", "team", descending=[True, False])
     team_wins.write_parquet(PRED_DIR / f"{season}_team_preds.parquet")
@@ -358,7 +433,7 @@ def main(
     player_preds.write_parquet(PRED_DIR / f"{season}_player_preds.parquet")
 
     # ---------------- console summary
-    print(f"\n== {season} projected final standings (top 15) ==")
+    print(f"\n== {season} projected final standings (top 15, model={winner}) ==")
     print(team_wins.head(15))
     print("\n== next 12 games ==")
     print(
@@ -375,13 +450,12 @@ def main(
         .select(["player_name", "team_abbrev", "gp", "source", "pred_pts", "pred_reb", "pred_ast"])
         .with_columns([pl.col(c).round(1) for c in ["pred_pts", "pred_reb", "pred_ast"]])
     )
-    print(f"\nwrote {PRED_DIR / (season + '_team_preds.parquet')}")
-    print(f"wrote {PRED_DIR / (season + '_team_preds_games.parquet')}")
-    print(f"wrote {PRED_DIR / (season + '_player_preds.parquet')}")
 
 
 if __name__ == "__main__":
-    s = sys.argv[1] if len(sys.argv) > 1 else "2026-27"
-    a = datetime.date.fromisoformat(sys.argv[2]) if len(sys.argv) > 2 else None
-    h = sys.argv[3] if len(sys.argv) > 3 else "30"
-    main(s, a, h)
+    args = [a for a in sys.argv[1:] if not a.startswith("--")]
+    flags = {a for a in sys.argv[1:] if a.startswith("--")}
+    s = args[0] if len(args) > 0 else "2026-27"
+    a = datetime.date.fromisoformat(args[1]) if len(args) > 1 else None
+    h = args[2] if len(args) > 2 else "30"
+    main(s, a, h, allow_stale="--allow-stale" in flags)
