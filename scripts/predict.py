@@ -441,8 +441,11 @@ def main(
 
     pg_all = build_player_games(season)
     pg_asof = pg_all.filter(pl.col("game_date") < asof)
+    pg_reg_asof = pg_asof.filter(~pl.col("game_id").cast(pl.String).str.starts_with("001"))
     prev_stats = pl.read_parquet(RAW_DIR / f"{prior}_season_stats.parquet")
-    active = set(pg_asof["player_id"].to_list())
+    # Exclude preseason-only players who haven't appeared in regular-season games when reg season has started
+    active_src = pg_reg_asof if len(pg_reg_asof) > 0 else pg_asof
+    active = set(active_src["player_id"].to_list())
 
     train_frames = [build_player_games(s) for s in available_seasons() if s < season]
     train_frames.append(pg_asof)
@@ -458,11 +461,11 @@ def main(
         minutes_model=minutes_model,
         horizon_days=horizon_days,
         team_games_map=team_games_map,
-    )
+    ).filter(pl.col("player_id").is_in(list(active)))
 
     combined = _combine_player_preds(marcel, decay)
     gp = (
-        pg_asof.sort("game_date")
+        active_src.sort("game_date")
         .group_by("player_id")
         .agg(
             pl.len().alias("gp"),

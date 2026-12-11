@@ -30,14 +30,15 @@ from bang_bang.data.positions import (
 
 # Position-specific basketball category weights for z-score grading.
 POS_WEIGHTS: dict[str, dict[str, float]] = {
-    "PG": {"pts": 2.4, "reb": 0.9, "ast": 1.8, "stl": 0.7, "blk": 0.4, "ts_imp": 0.6, "tov": -0.35, "min": 0.6},
-    "SG": {"pts": 2.5, "reb": 1.0, "ast": 1.3, "stl": 0.8, "blk": 0.5, "ts_imp": 0.7, "tov": -0.35, "min": 0.6},
-    "SF": {"pts": 2.4, "reb": 1.2, "ast": 1.2, "stl": 0.8, "blk": 0.6, "ts_imp": 0.65, "tov": -0.35, "min": 0.6},
-    "PF": {"pts": 2.3, "reb": 1.5, "ast": 1.1, "stl": 0.7, "blk": 0.9, "ts_imp": 0.6, "tov": -0.35, "min": 0.6},
-    "C": {"pts": 2.2, "reb": 1.7, "ast": 1.1, "stl": 0.6, "blk": 1.1, "ts_imp": 0.6, "tov": -0.35, "min": 0.6},
+    "PG": {"pts": 2.8, "reb": 0.9, "ast": 1.9, "stl": 0.60, "blk": 0.35, "ts_imp": 0.60, "tov": -0.25, "min": 0.8},
+    "SG": {"pts": 2.9, "reb": 1.0, "ast": 1.3, "stl": 0.65, "blk": 0.45, "ts_imp": 0.70, "tov": -0.25, "min": 0.8},
+    "SF": {"pts": 2.8, "reb": 1.2, "ast": 1.2, "stl": 0.65, "blk": 0.55, "ts_imp": 0.65, "tov": -0.25, "min": 0.8},
+    "PF": {"pts": 2.7, "reb": 1.5, "ast": 1.1, "stl": 0.55, "blk": 0.85, "ts_imp": 0.60, "tov": -0.25, "min": 0.8},
+    "C": {"pts": 2.6, "reb": 1.7, "ast": 1.1, "stl": 0.45, "blk": 1.05, "ts_imp": 0.60, "tov": -0.25, "min": 0.8},
 }
 
 _CATS = ("pts", "reb", "ast", "stl", "blk", "ts_imp", "tov", "min")
+_Z_CLIP = 3.0
 
 
 @dataclass
@@ -101,7 +102,10 @@ def _compute_weighted_z(
 
     out: dict[int, float] = {}
     for r in elig_active:
-        score = sum(wmap[c] * (r[vec_key][c] - stats[c][0]) / stats[c][1] for c in _CATS) / wsum
+        score = sum(
+            wmap[c] * max(-_Z_CLIP, min(_Z_CLIP, (r[vec_key][c] - stats[c][0]) / stats[c][1]))
+            for c in _CATS
+        ) / wsum
         out[r["player_id"]] = score
     return out
 
@@ -138,6 +142,7 @@ def compute_position_rankings(
     top_n: int = 10,
     sort_by: str = "totals",
     injury_report: pl.DataFrame | None = None,
+    team_games_map: dict[int, int] | None = None,
 ) -> PositionRankingResult:
     """Rank active NBA players by position and diff against the preseason baseline."""
     reg_games = _filter_reg_season(games).filter(pl.col("game_date") < asof)
@@ -254,17 +259,20 @@ def compute_position_rankings(
             pname, raw_pos, height, ast36=ast36, reb36=reb36, blk36=blk36, baseline_position=b_pos
         )
 
+        avail = float(ir_row["future_avail_pct"]) if ir_row else 1.0
+        sched_g = float(team_games_map[tid]) if (team_games_map and tid in team_games_map) else 13.6
+        est_fut_g = sched_g * avail
         dm = dec_map.get(pid)
-        scale_fallback = max(gp, 1) * 0.5
+        scale_fallback = sched_g * min(gp / 8.0, 1.0)
         tot_vec = {
-            "pts": s_stats["pts"] + (float(dm["pred_pts"]) if dm else pg_blend["pts"] * scale_fallback),
-            "reb": s_stats["reb"] + (float(dm["pred_reb"]) if dm else pg_blend["reb"] * scale_fallback),
-            "ast": s_stats["ast"] + (float(dm["pred_ast"]) if dm else pg_blend["ast"] * scale_fallback),
-            "stl": s_stats["stl"] + (float(dm["pred_stl"]) if dm else pg_blend["stl"] * scale_fallback),
-            "blk": s_stats["blk"] + (float(dm["pred_blk"]) if dm else pg_blend["blk"] * scale_fallback),
-            "ts_imp": s_stats["ts_imp"] * (1.0 + 13.6 / max(gp, 1)),
-            "tov": s_stats["tov"],
-            "min": s_stats["min"] + mpg5 * 13.6,
+            "pts": s_stats["pts"] + (float(dm["pred_pts"]) if dm else pg_blend["pts"] * scale_fallback) * avail,
+            "reb": s_stats["reb"] + (float(dm["pred_reb"]) if dm else pg_blend["reb"] * scale_fallback) * avail,
+            "ast": s_stats["ast"] + (float(dm["pred_ast"]) if dm else pg_blend["ast"] * scale_fallback) * avail,
+            "stl": s_stats["stl"] + (float(dm["pred_stl"]) if dm else pg_blend["stl"] * scale_fallback) * avail,
+            "blk": s_stats["blk"] + (float(dm["pred_blk"]) if dm else pg_blend["blk"] * scale_fallback) * avail,
+            "ts_imp": s_stats["ts_imp"] + pg_blend["ts_imp"] * est_fut_g,
+            "tov": s_stats["tov"] + pg_blend["tov"] * est_fut_g,
+            "min": s_stats["min"] + mpg5 * est_fut_g,
         }
 
         records.append({

@@ -95,6 +95,7 @@ def main(
         top_n=top_n,
         sort_by=sort_mode,
         injury_report=inj_report,
+        team_games_map=team_games_map,
     )
 
     res.rankings.write_parquet(PRED_DIR / f"{season}_position_rankings.parquet")

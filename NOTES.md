@@ -46,10 +46,10 @@ Keep this current — it exists so no experiment gets re-run.
   - `scripts/board.py [season]` — renders `data/predictions/board_{season}.html` widget
     (light/dark CSS, **dynamic model subtitle from `model_name`** (round 2), IR pills, positional Top-5 & IR tables when present)
   - Outputs in `data/predictions/` (gitignored): team_preds, team_preds_games, player_preds, position_rankings, injury_report
-- `tests/` — **18 tests** (`uv run pytest`): Brier/log-loss metrics, -110 EV, Log5 + away-team +
+- `tests/` — **19 tests** (`uv run pytest`): Brier/log-loss metrics, -110 EV, Log5 + away-team +
   monotone shrinkage, offseason reversion, b2b rest, minute-weighted decay, right-censoring/DNP
   retention, warmup game ids, schedule window counts, NetRtgTracker matchup sensitivity +
-  offseason carry, multi-position grading + active gating, and IR OFS/availability enrichment.
+  offseason carry, multi-position grading + active gating + z-clipping, and IR OFS/availability enrichment.
 - `scripts/plot_benchmarks.py` (added 2026-11-20) — regenerates README benchmark charts in `DOCS/assets/`.
 
 ## Baselines — settled results

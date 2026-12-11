@@ -152,3 +152,36 @@ def test_active_gating_removes_out_players_and_tracks_per_game_vs_totals():
     assert leb["eligible_positions"] == "SF/PF"
     leb_cross = res.cross_position.filter(pl.col("player_name") == "LeBron James").to_dicts()
     assert len(leb_cross) == 1 and leb_cross[0]["secondary_pos"] == "PF"
+
+
+def test_z_clipping_prevents_single_stat_outlier_from_beating_star():
+    d0 = datetime.date(2026, 10, 20)
+    team_dates = [d0 + datetime.timedelta(days=2 * i) for i in range(10)]
+    asof = team_dates[-1] + datetime.timedelta(days=2)
+    games = pl.DataFrame([
+        {"game_id": f"002260{i:04d}", "game_date": d, "home_team_id": 10, "away_team_id": 20}
+        for i, d in enumerate(team_dates)
+    ])
+    positions_df = _synth_positions_df([
+        (1, "Jalen Brunson", 10, "NYK", "G", "6-2"),
+        (2, "Steal Specialist", 10, "TST", "G", "6-5"),
+        (3, "Normal Guard", 20, "OTH", "G", "6-3"),
+    ])
+    pg_rows = []
+    for i, d in enumerate(team_dates):
+        gid = f"002260{i:04d}"
+        pg_rows.extend([
+            {"game_id": gid, "game_date": d, "player_id": 1, "player_name": "Jalen Brunson", "team_id": 10, "team_abbrev": "NYK", "min": 35.0, "pts": 26.0, "reb": 3.5, "ast": 6.5, "stl": 0.9, "blk": 0.2, "tov": 2.0, "fgm": 9.5, "fga": 19.0, "fg3m": 2.5, "fta": 5.0, "ftm": 4.5},
+            {"game_id": gid, "game_date": d, "player_id": 2, "player_name": "Steal Specialist", "team_id": 10, "team_abbrev": "TST", "min": 28.0, "pts": 9.0, "reb": 3.5, "ast": 4.5, "stl": 6.0, "blk": 0.2, "tov": 1.8, "fgm": 3.5, "fga": 8.0, "fg3m": 1.0, "fta": 1.5, "ftm": 1.0},
+            {"game_id": gid, "game_date": d, "player_id": 3, "player_name": "Normal Guard", "team_id": 20, "team_abbrev": "OTH", "min": 30.0, "pts": 15.0, "reb": 3.5, "ast": 5.0, "stl": 1.0, "blk": 0.3, "tov": 2.0, "fgm": 5.5, "fga": 12.0, "fg3m": 1.5, "fta": 3.0, "ftm": 2.5},
+        ])
+    res = compute_position_rankings(
+        games=games,
+        player_games=pl.DataFrame(pg_rows),
+        positions_df=positions_df,
+        asof=asof,
+        min_pool_gp=2,
+        min_pool_mpg=10.0,
+    )
+    pg_ranks = {r["player_name"]: r["rank_totals"] for r in res.rankings.filter(pl.col("position") == "PG").iter_rows(named=True)}
+    assert pg_ranks["Jalen Brunson"] < pg_ranks["Steal Specialist"]
