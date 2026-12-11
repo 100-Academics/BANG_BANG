@@ -134,7 +134,7 @@ uv run python scripts/plot_benchmarks.py
 - **Box Scores & Percentages**: [Basketball-Reference](https://www.basketball-reference.com/), [StatMuse NBA](https://www.statmuse.com/nba), [Cleaning the Glass](https://cleaningtheglass.com/stats/players), [Dunks & Threes](https://dunksandthrees.com/)
 - **Tracking & Rim Protection**: [NBA.com Stats](https://www.nba.com/stats/players/traditional?Season=2026-27)
 - **LEBRON & Advanced Skill Metrics**: [BBall Index](https://www.bball-index.com/)
-
+- **BANG_BANG Name** If your are new to Basketball, watch this https://www.youtube.com/watch?v=GEMVGHoenXM
 </details>
 
 ## License
