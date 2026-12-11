@@ -150,9 +150,15 @@ def main(season: str):
     for i, r in enumerate(players.head(50).iter_rows(named=True), 1):
         src = "decay" if r["source"] == "per36_decay" else "marcel"
         team_str = html.escape(str(r["team_abbrev"] or ""))
+        ir_stat = str(r.get("ir_status") or "")
+        ir_ret = r.get("ir_return_date")
+        ir_badge = ""
+        if ir_stat:
+            ret_txt = f" {ir_ret.strftime('%m/%d')}" if ir_ret else ""
+            ir_badge = f" <span class='pill'>{html.escape(ir_stat + ret_txt)}</span>"
         out.append(
             f"<tr><td class='num muted'>{i}</td>"
-            f"<td class='strong'>{html.escape(str(r['player_name']))}</td>"
+            f"<td class='strong'>{html.escape(str(r['player_name']))}{ir_badge}</td>"
             f"<td class='muted'>{team_str}</td>"
             f"<td class='num muted'>{r[gp_col]}</td>"
             f"<td class='num muted'>{src}</td>"
@@ -163,6 +169,57 @@ def main(season: str):
             f"<td class='num'>{r['pred_blk']:.1f}</td></tr>"
         )
     out.append("</table>")
+
+    pos_path = PRED_DIR / f"{season}_position_rankings.parquet"
+    if pos_path.exists():
+        pos_df = pl.read_parquet(pos_path)
+        out.append("<h2>Positional Top 5 (Active, Totals &amp; Form Grade)</h2>")
+        out.append(
+            "<table><tr><th>pos</th><th>#</th><th>player</th><th>elig</th>"
+            "<th class='num'>gp</th><th class='num'>PPG/RPG/APG</th>"
+            "<th class='num'>totZ</th><th class='num'>pgZ</th></tr>"
+        )
+        for pos in ("PG", "SG", "SF", "PF", "C"):
+            sub = pos_df.filter(pl.col("position") == pos).sort("rank_totals").head(5)
+            for r in sub.iter_rows(named=True):
+                out.append(
+                    f"<tr><td class='muted'>{pos}</td>"
+                    f"<td class='num muted'>{r['rank_totals']}</td>"
+                    f"<td class='strong'>{html.escape(str(r['player_name']))}</td>"
+                    f"<td class='muted'>{html.escape(str(r['eligible_positions']))}</td>"
+                    f"<td class='num muted'>{r['gp']}/{r['team_gp']}</td>"
+                    f"<td class='num'>{r['ppg']:.1f}/{r['rpg']:.1f}/{r['apg']:.1f}</td>"
+                    f"<td class='num strong'>{r['totals_grade']:+.2f}</td>"
+                    f"<td class='num'>{r['per_game_grade']:+.2f} (#{r['rank_per_game']})</td></tr>"
+                )
+        out.append("</table>")
+
+    inj_path = PRED_DIR / f"{season}_injury_report.parquet"
+    if inj_path.exists():
+        inj_df = pl.read_parquet(inj_path).filter(
+            pl.col("out_for_season") | (pl.col("baseline_tag") != "")
+        )
+        if len(inj_df) > 0:
+            out.append("<h2>Injury Report &middot; Out For Season &amp; Baseline Notables</h2>")
+            out.append(
+                "<table><tr><th>player</th><th>pos</th><th>status</th>"
+                "<th>injury</th><th class='num'>missed</th>"
+                "<th class='num'>est. return</th><th class='num'>avail30d</th></tr>"
+            )
+            for r in inj_df.iter_rows(named=True):
+                ret_s = str(r["return_date"]) if r["return_date"] else "TBD"
+                tag_s = f" ({r['baseline_tag']})" if r["baseline_tag"] else ""
+                out.append(
+                    f"<tr><td class='strong'>{html.escape(str(r['player_name']))}"
+                    f"<span class='muted'>{html.escape(tag_s)}</span></td>"
+                    f"<td class='muted'>{html.escape(str(r['eligible_positions'] or r['primary_pos']))}</td>"
+                    f"<td><span class='pill'>{html.escape(str(r['fantasy_status']))}</span></td>"
+                    f"<td class='muted'>{html.escape(str(r['injury']))}</td>"
+                    f"<td class='num muted'>{r['games_missed_total']}/{r['team_gp']}</td>"
+                    f"<td class='num'>{html.escape(ret_s)}</td>"
+                    f"<td class='num'>{r['future_avail_pct']:.0%}</td></tr>"
+                )
+            out.append("</table>")
 
     out.append(
         "<div class='foot'>Team model selected walk-forward on prior-season holdout "

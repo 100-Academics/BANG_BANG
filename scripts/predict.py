@@ -27,6 +27,7 @@ import sys
 
 import polars as pl
 
+from bang_bang.baselines.injuries import build_injury_report
 from bang_bang.baselines.player_baselines import (
     COMPONENTS,
     fit_minutes_model,
@@ -35,7 +36,12 @@ from bang_bang.baselines.player_baselines import (
 )
 from bang_bang.baselines.team_baselines import EloTracker, NetRtgTracker
 from bang_bang.data.build import build_games, build_player_games
-from bang_bang.data.fetch import RAW_DIR, fetch_schedule
+from bang_bang.data.fetch import (
+    RAW_DIR,
+    fetch_injuries,
+    fetch_player_positions,
+    fetch_schedule,
+)
 from bang_bang.data.filters import (
     available_seasons,
     filter_nba_games,
@@ -166,11 +172,49 @@ def _combine_player_preds(marcel: pl.DataFrame, decay: pl.DataFrame) -> pl.DataF
     return joined.select(exprs)
 
 
+def _apply_live_ir_availability(
+    player_preds: pl.DataFrame,
+    season: str,
+    games: pl.DataFrame,
+    pg_asof: pl.DataFrame,
+    sched: pl.DataFrame,
+    asof: datetime.date,
+    horizon_days: int,
+) -> pl.DataFrame:
+    """Scale player projections by schedule-aware IR availability on live runs."""
+    inj_raw = fetch_injuries(season)
+    positions_df = fetch_player_positions(season)
+    rep = build_injury_report(
+        injuries_df=inj_raw,
+        games=games,
+        player_games=pg_asof,
+        positions_df=positions_df,
+        schedule=sched,
+        asof=asof,
+        horizon_days=horizon_days,
+    )
+    ir_cols = rep.filter(pl.col("player_id").is_not_null()).select([
+        pl.col("player_id").cast(pl.Int32).alias("player_id"),
+        pl.col("fantasy_status").alias("ir_status"),
+        pl.col("return_date").alias("ir_return_date"),
+        pl.col("future_avail_pct"),
+    ])
+    joined = player_preds.join(ir_cols, on="player_id", how="left").with_columns([
+        pl.col("ir_status").fill_null(""),
+        pl.col("future_avail_pct").fill_null(1.0),
+    ])
+    return joined.with_columns([
+        (pl.col(f"pred_{c}") * pl.col("future_avail_pct")).alias(f"pred_{c}")
+        for c in COMPONENTS
+    ])
+
+
 def main(
     season: str,
     asof: datetime.date | None = None,
     horizon: str = "30",
     allow_stale: bool = False,
+    apply_ir: bool = True,
 ):
     asof = asof or datetime.date.today()
     prior = prev_season(season)
@@ -428,8 +472,25 @@ def main(
     player_preds = (
         combined.join(gp, on="player_id", how="left")
         .with_columns(pl.lit(int(round(horizon_days))).alias("horizon_days"))
-        .sort("pred_pts", descending=True)
     )
+    is_live_asof = abs((datetime.date.today() - asof).days) <= 7
+    if apply_ir and is_live_asof:
+        player_preds = _apply_live_ir_availability(
+            player_preds,
+            season=season,
+            games=cur,
+            pg_asof=pg_asof,
+            sched=sched,
+            asof=asof,
+            horizon_days=int(round(horizon_days)),
+        )
+    else:
+        player_preds = player_preds.with_columns([
+            pl.lit("").alias("ir_status"),
+            pl.lit(None, dtype=pl.Date).alias("ir_return_date"),
+            pl.lit(1.0).alias("future_avail_pct"),
+        ])
+    player_preds = player_preds.sort("pred_pts", descending=True)
     player_preds.write_parquet(PRED_DIR / f"{season}_player_preds.parquet")
 
     # ---------------- console summary
@@ -458,4 +519,10 @@ if __name__ == "__main__":
     s = args[0] if len(args) > 0 else "2026-27"
     a = datetime.date.fromisoformat(args[1]) if len(args) > 1 else None
     h = args[2] if len(args) > 2 else "30"
-    main(s, a, h, allow_stale="--allow-stale" in flags)
+    main(
+        s,
+        a,
+        h,
+        allow_stale="--allow-stale" in flags,
+        apply_ir="--no-ir" not in flags,
+    )

@@ -4,11 +4,11 @@ This is an **NBA basketball projection model** (`BANG_BANG`).
 
 ## Project Structure
 
-- `src/bang_bang/data/` — `nba_api` fetchers (`fetch.py`), parquet builders (`build.py`), and shared NBA schedule/warmup filters (`filters.py`)
-- `src/bang_bang/baselines/` — Team models (`team_baselines.py`: ELO, Net Rating Pythagorean + Log5) and player models (`player_baselines.py`: Marcel, minute-weighted per-36 decay + minutes regression)
+- `src/bang_bang/data/` — `nba_api` / ESPN fetchers (`fetch.py`), parquet builders (`build.py`), shared NBA schedule/warmup filters (`filters.py`), and preseason positional baseline + multi-position resolver (`positions.py`)
+- `src/bang_bang/baselines/` — Team models (`team_baselines.py`: ELO, Net Rating Pythagorean + Log5), player models (`player_baselines.py`: Marcel, minute-weighted per-36 decay + minutes regression), positional grading (`position_rankings.py`), and IR enrichment (`injuries.py`)
 - `src/bang_bang/eval/` — Proper scoring rules (`metrics.py`: Brier, log-loss, calibration, MAE/RMSE/bias/Spearman)
-- `scripts/` — Data fetching, backtesting, experiments, live predictions (`predict.py`), and HTML board rendering (`board.py`)
-- `tests/` — Unit tests covering leakage, offseason ELO reversion, Log5, minute-weighting, and rookie retention
+- `scripts/` — Data fetching, backtesting, experiments, live predictions (`predict.py`), positional rankings (`pos_rankings.py`), injury report (`injury_report.py`), and HTML board rendering (`board.py`)
+- `tests/` — Unit tests covering leakage, offseason ELO reversion, Log5, minute-weighting, rookie retention, multi-position grading, and IR availability
 - `NOTES.md` — Experiment log and settled decisions
 
 ## Scope

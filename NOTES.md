@@ -23,28 +23,33 @@ Keep this current — it exists so no experiment gets re-run.
   below). predict.py now runs a full-season 4-arm A/B, ships blend_elo_netrtg on 2026-11-20.**
 
 ## Layout
-- `src/bang_bang/data/fetch.py` — nba_api fetchers (schedule, team logs, per-team player logs, season stats w/ AGE); league-wide log calls with retry/backoff + per-team fallback
+- `src/bang_bang/data/fetch.py` — nba_api fetchers (schedule, team logs, per-team player logs, season stats w/ AGE, player positions via `PlayerIndex`) + ESPN public `/injuries` IR feed; league-wide log calls with retry/backoff + per-team fallback
 - `src/bang_bang/data/build.py` — builds `games.parquet` (per-game, home/away box + poss/ortg/drtg) and `player_games.parquet`
 - `src/bang_bang/data/filters.py` — shared `nba_team_ids`, `filter_nba_games`, `warmup_game_ids` (update-all), `prev_season`, `available_seasons`, `team_scheduled_games_in_window`
+- `src/bang_bang/data/positions.py` — 2026-10-12 preseason Top-10 positional baseline + primary/multi-position eligibility resolver (`PG`/`SG`/`SF`/`PF`/`C`)
 - `src/bang_bang/baselines/team_baselines.py` — home_floor, elo_538 (offseason reversion + b2b rest), netrtg_pyth (Log5 + shrinkage), **NetRtgTracker (stateful, offseason 12-game carry)** (round 2)
 - `src/bang_bang/baselines/player_baselines.py` — per36_flat, per36_decay (minute-weighted, schedule-aware), marcel, fit_minutes_model (uncensored)
+- `src/bang_bang/baselines/position_rankings.py` — position-relative dual grading (`totals_grade` + `per_game_grade`), active/IR gating, cross-position grading, form/benching flags
+- `src/bang_bang/baselines/injuries.py` — IR enrichment (games missed, missed streak, OFS detection, return dates, schedule-aware `future_avail_pct`)
 - `src/bang_bang/eval/metrics.py` — acc/brier/logloss/cal (teams; betting EV at -110 only with market probs); MAE/RMSE/bias/Spearman (players; zero-filled DNP pool)
 - `scripts/eval_team.py [season]`, `scripts/eval_player_window.py <season> <prior> <asof>`, `scripts/eval_player.py [asof]`, `scripts/exp_early_ab.py` (early/late A/B, round 2)
-- **Live entry points (added 2026-10-26):**
+- **Live entry points (added 2026-10-26; positional + IR added 2026-12-11):**
   - `scripts/fetch_live.py [season] [refresh]` — fetch an in-progress season (default 2026-27)
-  - `scripts/predict.py [season] [asof] [horizon|eos] [--allow-stale]` — **round 2**: staleness
+  - `scripts/predict.py [season] [asof] [horizon|eos] [--allow-stale] [--no-ir]` — **round 2**: staleness
     guard (abort if played logs >5d behind asof), **full-season 4-arm A/B on prior season
     (incl. early games 1–10): elo_fresh / elo_carry / netrtg_carry / blend_elo_netrtg,
     selected by Brier**, early-season tie guard (<15 gp: never ship fresh on a ≤0.0015 tie),
     82-game TBD normalization, logit-based spread calibration, dynamic `model_name` output;
-    player 30-day (or eos) projections (marcel + per36_decay outer join, minutes blend)
+    player 30-day (or eos) projections (marcel + per36_decay outer join, minutes blend, live IR `future_avail_pct` scaling)
+  - `scripts/pos_rankings.py [season] [asof] [--sort totals|per_game] [--top N] [--refresh-ir]` — positional Top-N active rankings, baseline diff, and multi-position cross-grades
+  - `scripts/injury_report.py [season] [asof] [--refresh] [--pos POS] [--team ABC] [--ofs-only]` — live IR report (OFS, return dates, games missed, 30d availability)
   - `scripts/board.py [season]` — renders `data/predictions/board_{season}.html` widget
-    (light/dark CSS, **dynamic model subtitle from `model_name`** (round 2))
-  - Outputs in `data/predictions/` (gitignored): team_preds, team_preds_games, player_preds
-- `tests/` (added 2026-11-20) — **13 tests**: Brier/log-loss metrics, -110 EV, Log5 + away-team +
+    (light/dark CSS, **dynamic model subtitle from `model_name`** (round 2), IR pills, positional Top-5 & IR tables when present)
+  - Outputs in `data/predictions/` (gitignored): team_preds, team_preds_games, player_preds, position_rankings, injury_report
+- `tests/` — **18 tests** (`uv run pytest`): Brier/log-loss metrics, -110 EV, Log5 + away-team +
   monotone shrinkage, offseason reversion, b2b rest, minute-weighted decay, right-censoring/DNP
-  retention, warmup game ids, schedule window counts, **NetRtgTracker matchup sensitivity +
-  offseason carry** (round 2). `uv run pytest` → 13 passed.
+  retention, warmup game ids, schedule window counts, NetRtgTracker matchup sensitivity +
+  offseason carry, multi-position grading + active gating, and IR OFS/availability enrichment.
 - `scripts/plot_benchmarks.py` (added 2026-11-20) — regenerates README benchmark charts in `DOCS/assets/`.
 
 ## Baselines — settled results
